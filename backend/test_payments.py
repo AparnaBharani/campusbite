@@ -170,7 +170,7 @@ class PaymentFlowTests(unittest.IsolatedAsyncioTestCase):
                 )
             self.assertEqual(dup_exc.exception.status_code, 409)
 
-            # Student pays immediately while order is PLACED.
+            # Student pays immediately while order is PLACED -> confirmed & rider dispatched right away.
             session = await main.create_order_payment(first["id"], account=student)
             paid = await main.verify_order_payment(
                 first["id"],
@@ -184,13 +184,8 @@ class PaymentFlowTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(paid["payment_status"], "PAID")
             self.assertEqual(paid["payment_app"], "PhonePe")
-            self.assertEqual(paid["status"], OrderStatus.PLACED.value)
-
-            # Canteen accepting a pre-paid order dispatches rider immediately.
-            accepted = await main.accept_order(first["id"], AcceptOrderRequest(prep_minutes=6), account=canteen)
-            self.assertEqual(accepted["status"], OrderStatus.PREPARING_AWAITING_RIDER.value)
-            self.assertEqual(accepted["rider_id"], "RIDER-01")
-            self.assertNotIn("otp", accepted)
+            self.assertEqual(paid["status"], OrderStatus.PREPARING_AWAITING_RIDER.value)
+            self.assertEqual(paid["rider_id"], "RIDER-01")
             self.assertIsNotNone(main.orders[first["id"]]["otp"])
 
             # Once cancelled, student can place a new order and cancel it while unpaid.

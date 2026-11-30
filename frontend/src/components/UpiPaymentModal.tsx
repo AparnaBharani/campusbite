@@ -236,24 +236,16 @@ export default function UpiPaymentModal({ order, paymentSession, busy, onConfirm
                     );
                   })}
                 </div>
-                <a
-                  href={paymentSession.upi_uri}
-                  className="block rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-center text-[11px] font-bold text-slate-700 hover:bg-slate-100"
-                >
-                  Open UPI app directly on mobile (`upi://pay`) ↗
-                </a>
               </div>
             )}
 
             {tab === 'qr' && (
-              <div className="flex flex-col items-center rounded-2xl border border-slate-100 bg-slate-50 p-4 text-center">
-                {qrDataUrl ? (
-                  <img src={qrDataUrl} alt="UPI Payment QR Code" className="h-44 w-44 rounded-xl border border-slate-200 bg-white p-2" />
-                ) : (
-                  <div className="grid h-44 w-44 place-items-center rounded-xl bg-white text-xs text-slate-400">Generating QR…</div>
-                )}
-                <p className="mt-3 text-xs font-bold text-slate-700">Scan with Google Pay, PhonePe, Paytm or BHIM</p>
-                <p className="mt-1 text-[10px] text-slate-500">Payee: {paymentSession.merchant_vpa} · ₹{order.total}</p>
+              <div className="flex flex-col items-center rounded-2xl border border-amber-200 bg-amber-50 p-4 text-center">
+                <div className="rounded-xl bg-white px-3 py-2 text-xs font-extrabold text-amber-900">Sandbox Mode — Real Phone Scan Disabled</div>
+                <p className="mt-2 text-xs text-amber-900">
+                  To scan a real Google Pay QR code on your phone, set <code className="rounded bg-white px-1.5 py-0.5 font-mono text-[11px]">MERCHANT_UPI_VPA=your-gpay-id@okicici</code> in <code className="rounded bg-white px-1.5 py-0.5 font-mono text-[11px]">backend/.env</code> and refresh.
+                </p>
+                <p className="mt-2 text-[11px] text-amber-800">Or click the button below to complete a Sandbox demo payment.</p>
               </div>
             )}
 

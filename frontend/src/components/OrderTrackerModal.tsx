@@ -7,12 +7,12 @@ import UpiPaymentModal from './UpiPaymentModal';
 
 interface Props { token: string; order: Order; orders: Order[]; campus: CampusGeoJSON | null; live: LiveSnapshot | null; onClose: () => void; onRefresh: () => Promise<void> }
 const steps = [
-  { label: 'Order placed', statuses: ['PLACED', 'AVAILABLE_PENDING_PAYMENT', 'PREPARING', 'RIDER_AT_CANTEEN', 'FOOD_RECEIVED', 'OUT_FOR_DELIVERY', 'ARRIVED_AT_HOSTEL', 'DELIVERED'] },
-  { label: 'Food confirmed', statuses: ['AVAILABLE_PENDING_PAYMENT', 'PREPARING', 'RIDER_AT_CANTEEN', 'FOOD_RECEIVED', 'OUT_FOR_DELIVERY', 'ARRIVED_AT_HOSTEL', 'DELIVERED'] },
-  { label: 'Payment', statuses: ['PREPARING_AWAITING_RIDER', 'OUT_FOR_DELIVERY', 'ARRIVED_AT_HOSTEL', 'DELIVERED'] },
-  { label: 'Preparing', statuses: ['PREPARING_AWAITING_RIDER', 'OUT_FOR_DELIVERY', 'ARRIVED_AT_HOSTEL', 'DELIVERED'] },
-  { label: 'Rider pickup', statuses: ['OUT_FOR_DELIVERY', 'ARRIVED_AT_HOSTEL', 'DELIVERED'] },
-  { label: 'Food received', statuses: ['OUT_FOR_DELIVERY', 'ARRIVED_AT_HOSTEL', 'DELIVERED'] },
+  { label: 'Order placed', statuses: ['PLACED', 'AVAILABLE_PENDING_PAYMENT', 'PREPARING_AWAITING_RIDER', 'PREPARING', 'RIDER_AT_CANTEEN', 'FOOD_RECEIVED', 'OUT_FOR_DELIVERY', 'ARRIVED_AT_HOSTEL', 'DELIVERED'] },
+  { label: 'Food confirmed', statuses: ['AVAILABLE_PENDING_PAYMENT', 'PREPARING_AWAITING_RIDER', 'PREPARING', 'RIDER_AT_CANTEEN', 'FOOD_RECEIVED', 'OUT_FOR_DELIVERY', 'ARRIVED_AT_HOSTEL', 'DELIVERED'] },
+  { label: 'Payment', statuses: ['PREPARING_AWAITING_RIDER', 'PREPARING', 'RIDER_AT_CANTEEN', 'FOOD_RECEIVED', 'OUT_FOR_DELIVERY', 'ARRIVED_AT_HOSTEL', 'DELIVERED'] },
+  { label: 'Preparing', statuses: ['PREPARING_AWAITING_RIDER', 'PREPARING', 'RIDER_AT_CANTEEN', 'FOOD_RECEIVED', 'OUT_FOR_DELIVERY', 'ARRIVED_AT_HOSTEL', 'DELIVERED'] },
+  { label: 'Rider pickup', statuses: ['RIDER_AT_CANTEEN', 'FOOD_RECEIVED', 'OUT_FOR_DELIVERY', 'ARRIVED_AT_HOSTEL', 'DELIVERED'] },
+  { label: 'Food received', statuses: ['FOOD_RECEIVED', 'OUT_FOR_DELIVERY', 'ARRIVED_AT_HOSTEL', 'DELIVERED'] },
   { label: 'On the way', statuses: ['OUT_FOR_DELIVERY', 'ARRIVED_AT_HOSTEL', 'DELIVERED'] },
   { label: 'Delivered', statuses: ['DELIVERED'] },
 ];
@@ -21,7 +21,8 @@ export default function OrderTrackerModal({ token, order, orders, campus, live, 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [sandboxSession, setSandboxSession] = useState<PaymentOrderSession | null>(null);
-  const progress = order.status === 'CANCELLED' ? -1 : steps.reduce((last, step, index) => step.statuses.includes(order.status) ? index : last, 0);
+  const statusProgress = order.status === 'CANCELLED' ? -1 : steps.reduce((last, step, index) => step.statuses.includes(order.status) ? index : last, 0);
+  const progress = order.status === 'CANCELLED' ? -1 : order.payment_status === 'PAID' ? Math.max(statusProgress, 3) : statusProgress;
 
   async function completeVerification(payload: VerifyPaymentPayload) {
     setBusy(true);

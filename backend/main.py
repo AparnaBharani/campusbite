@@ -353,8 +353,7 @@ async def _finalize_paid_order(
         payment_mode=payment_mode,
         updated_at=now_iso(),
     )
-    if order["status"] == OrderStatus.AVAILABLE_PENDING_PAYMENT.value:
-        _dispatch_paid_order(order)
+    _dispatch_paid_order(order)
     await broadcast()
 
 
