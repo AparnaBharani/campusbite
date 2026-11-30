@@ -102,8 +102,41 @@ class VerifyPaymentRequest(BaseModel):
         return cleaned
 
 
+class SubmitUtrRequest(BaseModel):
+    gateway_order_id: str = Field(min_length=4, max_length=120)
+    session_token: str = Field(min_length=16, max_length=256)
+    utr: str = Field(pattern=r"^\d{12}$")
+    payment_app: str = Field(default="Google Pay", min_length=2, max_length=40)
+    upi_id: str | None = Field(default=None, max_length=100)
+
+    @field_validator("upi_id")
+    @classmethod
+    def validate_upi_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if "@" not in cleaned or " " in cleaned or len(cleaned) < 5:
+            raise ValueError("Enter a valid UPI ID (for example: name@okaxis)")
+        return cleaned
+
+
+class ConfirmUtrRequest(BaseModel):
+    approved: bool
+    prep_minutes: int = Field(default=6, ge=1, le=30)
+    rejection_reason: str | None = Field(default=None, max_length=200)
+
+    @field_validator("prep_minutes")
+    @classmethod
+    def supported_prep_time(cls, value: int) -> int:
+        if value not in (5, 6, 8, 12):
+            raise ValueError("Prep time must be 5, 6, 8, or 12 minutes")
+        return value
+
+
 class CreatePaymentResponse(BaseModel):
-    mode: Literal["razorpay", "sandbox"]
+    mode: Literal["razorpay", "direct_upi", "sandbox"]
     order_id: str
     gateway_order_id: str
     amount: int
@@ -135,15 +168,17 @@ class Order(BaseModel):
     total: int
     status: OrderStatus
     cancel_reason: str | None = None
-    payment_status: Literal["UNPAID", "PAID"] = "UNPAID"
+    payment_status: Literal["UNPAID", "PENDING_VERIFICATION", "PAID"] = "UNPAID"
     paid_to: str | None = None
     payment_gateway: str | None = None
     payment_method: str | None = None
     payment_app: str | None = None
     payment_id: str | None = None
+    payment_utr: str | None = None
+    payment_note: str | None = None
     gateway_order_id: str | None = None
     upi_id: str | None = None
-    payment_mode: Literal["razorpay", "sandbox"] | None = None
+    payment_mode: Literal["razorpay", "direct_upi", "sandbox"] | None = None
     otp: str | None = None
     rider_id: str | None = None
     rider_name: str | None = None

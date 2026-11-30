@@ -7,6 +7,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import secrets
 import urllib.error
 import urllib.parse
@@ -22,6 +23,25 @@ log = logging.getLogger("campusbite.payments")
 _SANDBOX_FALLBACK_SECRET = secrets.token_hex(32)
 _ENV_MTIMES: dict[Path, float] = {}
 _ENV_VALUES: dict[str, str] = {}
+_PLACEHOLDER_VPAS = {"campusbite@okicici", "yourname@okicici"}
+VPA_PATTERN = re.compile(r"^[a-zA-Z0-9._-]{2,64}@[a-zA-Z0-9]{2,32}$")
+UTR_PATTERN = re.compile(r"^\d{12}$")
+
+
+def is_valid_real_vpa(vpa: str | None) -> bool:
+    if not vpa:
+        return False
+    cleaned = vpa.strip()
+    return bool(VPA_PATTERN.match(cleaned) and cleaned.lower() not in _PLACEHOLDER_VPAS)
+
+
+def is_plausible_utr(utr: str) -> bool:
+    cleaned = utr.strip()
+    if not UTR_PATTERN.match(cleaned):
+        return False
+    if len(set(cleaned)) <= 1 or cleaned == "123456789012":
+        return False
+    return True
 
 
 def load_local_env() -> dict[str, str]:
@@ -77,8 +97,8 @@ def infer_upi_app(vpa: str | None) -> str:
 
 @dataclass(frozen=True)
 class PaymentConfig:
-    mode: str  # "razorpay" | "sandbox"
-    key_mode: str  # "test" | "live" | "sandbox"
+    mode: str  # "razorpay" | "direct_upi" | "sandbox"
+    key_mode: str  # "test" | "live" | "direct_upi" | "sandbox"
     key_id: str | None
     key_secret: str
     webhook_secret: str | None
@@ -88,13 +108,16 @@ class PaymentConfig:
 
 def get_payment_config() -> PaymentConfig:
     local_env = load_local_env()
+    mode_pref = (_env_get("PAYMENT_MODE", local_env) or "auto").lower()
     key_id = _env_get("RAZORPAY_KEY_ID", local_env) or None
     key_secret = _env_get("RAZORPAY_KEY_SECRET", local_env)
     webhook_secret = _env_get("RAZORPAY_WEBHOOK_SECRET", local_env) or None
     merchant_name = _env_get("MERCHANT_NAME", local_env) or "Campus Connect · Amrita"
-    merchant_vpa = _env_get("MERCHANT_UPI_VPA", local_env) or "campusbite@okicici"
+    raw_vpa = _env_get("MERCHANT_UPI_VPA", local_env)
+    merchant_vpa = raw_vpa or "campusbite@okicici"
+    signing_secret = _env_get("SANDBOX_PAYMENT_SECRET", local_env) or _SANDBOX_FALLBACK_SECRET
 
-    if key_id and key_secret:
+    if mode_pref in ("auto", "razorpay") and key_id and key_secret:
         key_mode = "live" if key_id.startswith("rzp_live_") else "test"
         return PaymentConfig(
             mode="razorpay",
@@ -106,12 +129,22 @@ def get_payment_config() -> PaymentConfig:
             merchant_vpa=merchant_vpa,
         )
 
-    sandbox_secret = _env_get("SANDBOX_PAYMENT_SECRET", local_env) or _SANDBOX_FALLBACK_SECRET
+    if mode_pref == "direct_upi" or (mode_pref == "auto" and is_valid_real_vpa(raw_vpa)):
+        return PaymentConfig(
+            mode="direct_upi",
+            key_mode="direct_upi",
+            key_id=None,
+            key_secret=signing_secret,
+            webhook_secret=webhook_secret,
+            merchant_name=merchant_name,
+            merchant_vpa=raw_vpa,
+        )
+
     return PaymentConfig(
         mode="sandbox",
         key_mode="sandbox",
         key_id=None,
-        key_secret=sandbox_secret,
+        key_secret=signing_secret,
         webhook_secret=webhook_secret,
         merchant_name=merchant_name,
         merchant_vpa=merchant_vpa,
@@ -219,6 +252,30 @@ async def create_gateway_order(order: dict[str, Any], config: PaymentConfig) -> 
             "merchant_vpa": config.merchant_vpa,
             "sandbox_payment_id": None,
             "sandbox_signature": None,
+        }
+
+    if config.mode == "direct_upi":
+        if not is_valid_real_vpa(config.merchant_vpa):
+            raise HTTPException(
+                503,
+                "Set a valid MERCHANT_UPI_VPA (for example: yourname@okicici) in backend/.env to accept real UPI payments",
+            )
+        gateway_order_id = f"upi_{order['id']}_{secrets.token_hex(4)}"
+        session_token = sign_razorpay_payload(config.key_secret, gateway_order_id, order["id"])
+        return {
+            "mode": "direct_upi",
+            "order_id": order["id"],
+            "gateway_order_id": gateway_order_id,
+            "amount": amount_paise,
+            "amount_inr": amount_inr,
+            "currency": "INR",
+            "key_id": None,
+            "merchant_name": config.merchant_name,
+            "description": f"Order #{order['id']} · {order['canteen']}",
+            "upi_uri": upi_uri,
+            "merchant_vpa": config.merchant_vpa,
+            "sandbox_payment_id": None,
+            "sandbox_signature": session_token,
         }
 
     gateway_order_id = f"order_sbx_{order['id']}_{secrets.token_hex(4)}"

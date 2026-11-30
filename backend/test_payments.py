@@ -13,7 +13,17 @@ if str(BACKEND_DIR) not in sys.path:
 import main  # noqa: E402
 import payments  # noqa: E402
 from auth import ACCOUNTS  # noqa: E402
-from models import AcceptOrderRequest, CancelOrderRequest, CancelReason, CreateOrderRequest, OrderItemInput, OrderStatus, VerifyPaymentRequest  # noqa: E402
+from models import (  # noqa: E402
+    AcceptOrderRequest,
+    CancelOrderRequest,
+    CancelReason,
+    ConfirmUtrRequest,
+    CreateOrderRequest,
+    OrderItemInput,
+    OrderStatus,
+    SubmitUtrRequest,
+    VerifyPaymentRequest,
+)
 
 
 class FakeSimulator:
@@ -199,6 +209,138 @@ class PaymentFlowTests(unittest.IsolatedAsyncioTestCase):
                 account=student,
             )
             self.assertEqual(cancelled["status"], OrderStatus.CANCELLED.value)
+
+    async def test_direct_upi_utr_safety_and_canteen_verification(self) -> None:
+        student = ACCOUNTS["CB.SC.U4AIE24220"]
+        canteen = ACCOUNTS["MC"]
+
+        self.assertFalse(payments.is_valid_real_vpa("campusbite@okicici"))
+        self.assertTrue(payments.is_valid_real_vpa("amrita.canteen@okicici"))
+        self.assertFalse(payments.is_plausible_utr("000000000000"))
+        self.assertFalse(payments.is_plausible_utr("123456789012"))
+        self.assertTrue(payments.is_plausible_utr("433512345678"))
+
+        with patch.dict(
+            os.environ,
+            {
+                "PAYMENT_MODE": "direct_upi",
+                "RAZORPAY_KEY_ID": "",
+                "RAZORPAY_KEY_SECRET": "",
+                "MERCHANT_UPI_VPA": "amrita.canteen@okicici",
+            },
+            clear=False,
+        ):
+            order = await main.create_order(
+                CreateOrderRequest(
+                    canteen="Main Canteen",
+                    destination="Amritam Gate",
+                    items=[OrderItemInput(item_id=4, quantity=1)],
+                ),
+                account=student,
+            )
+            oid = order["id"]
+            session = await main.create_order_payment(oid, account=student)
+            self.assertEqual(session["mode"], "direct_upi")
+            self.assertIn("pa=amrita.canteen%40okicici", session["upi_uri"])
+
+            # Bypassing via legacy /pay or /verify must fail in direct_upi mode.
+            with self.assertRaises(main.HTTPException) as pay_exc:
+                await main.pay_order(oid, account=student)
+            self.assertEqual(pay_exc.exception.status_code, 400)
+
+            # Submitting trivial UTR must fail.
+            with self.assertRaises(main.HTTPException) as utr_exc:
+                await main.submit_order_utr(
+                    oid,
+                    SubmitUtrRequest(
+                        gateway_order_id=session["gateway_order_id"],
+                        session_token=session["sandbox_signature"],
+                        utr="000000000000",
+                        payment_app="Google Pay",
+                    ),
+                    account=student,
+                )
+            self.assertEqual(utr_exc.exception.status_code, 422)
+
+            # Valid UTR moves payment to PENDING_VERIFICATION without dispatching rider yet.
+            pending = await main.submit_order_utr(
+                oid,
+                SubmitUtrRequest(
+                    gateway_order_id=session["gateway_order_id"],
+                    session_token=session["sandbox_signature"],
+                    utr="433512345678",
+                    payment_app="Google Pay",
+                    upi_id="student@okaxis",
+                ),
+                account=student,
+            )
+            self.assertEqual(pending["payment_status"], "PENDING_VERIFICATION")
+            self.assertIsNone(pending["rider_id"])
+            self.assertIsNone(pending.get("otp"))
+
+            # Student cannot self-cancel while UTR is pending verification.
+            with self.assertRaises(main.HTTPException) as cancel_exc:
+                await main.cancel_order(
+                    oid,
+                    CancelOrderRequest(reason=CancelReason.STUDENT_CANCELLED),
+                    account=student,
+                )
+            self.assertEqual(cancel_exc.exception.status_code, 409)
+
+            # Canteen rejects UTR -> resets to UNPAID with rejection note.
+            rejected = await main.confirm_order_utr(
+                oid,
+                ConfirmUtrRequest(approved=False, rejection_reason="Not credited in bank yet"),
+                account=canteen,
+            )
+            self.assertEqual(rejected["payment_status"], "UNPAID")
+            self.assertIsNone(rejected["payment_utr"])
+            self.assertEqual(rejected["payment_note"], "Not credited in bank yet")
+
+            # Student resubmits genuine UTR and canteen approves -> PAID + rider dispatched.
+            await main.submit_order_utr(
+                oid,
+                SubmitUtrRequest(
+                    gateway_order_id=session["gateway_order_id"],
+                    session_token=session["sandbox_signature"],
+                    utr="433598765432",
+                    payment_app="Google Pay",
+                ),
+                account=student,
+            )
+            approved = await main.confirm_order_utr(
+                oid,
+                ConfirmUtrRequest(approved=True, prep_minutes=6),
+                account=canteen,
+            )
+            self.assertEqual(approved["payment_status"], "PAID")
+            self.assertEqual(approved["status"], OrderStatus.PREPARING_AWAITING_RIDER.value)
+            self.assertEqual(approved["rider_id"], "RIDER-01")
+            self.assertIsNotNone(main.orders[oid]["otp"])
+
+            # Reusing the same UTR on another order must be blocked (409).
+            await main.cancel_order(oid, CancelOrderRequest(reason=CancelReason.FOOD_OVER), account=canteen)
+            order2 = await main.create_order(
+                CreateOrderRequest(
+                    canteen="Main Canteen",
+                    destination="Amritam Gate",
+                    items=[OrderItemInput(item_id=4, quantity=1)],
+                ),
+                account=student,
+            )
+            session2 = await main.create_order_payment(order2["id"], account=student)
+            with self.assertRaises(main.HTTPException) as replay_exc:
+                await main.submit_order_utr(
+                    order2["id"],
+                    SubmitUtrRequest(
+                        gateway_order_id=session2["gateway_order_id"],
+                        session_token=session2["sandbox_signature"],
+                        utr="433598765432",
+                        payment_app="Google Pay",
+                    ),
+                    account=student,
+                )
+            self.assertEqual(replay_exc.exception.status_code, 409)
 
 
 if __name__ == "__main__":

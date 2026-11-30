@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { CampusGeoJSON, LiveSnapshot, MenuItem, Order, PaymentConfigInfo, PaymentOrderSession, Session, VerifyPaymentPayload } from './types';
+import type { CampusGeoJSON, LiveSnapshot, MenuItem, Order, PaymentConfigInfo, PaymentOrderSession, Session, SubmitUtrPayload, VerifyPaymentPayload } from './types';
 
 const API_BASE = (import.meta.env.VITE_API_URL as string | undefined)?.replace(/\/$/, '') ?? '';
 
@@ -57,3 +57,10 @@ export const createOrderPayment = (orderId: string, token: string) =>
   api<PaymentOrderSession>(`/api/orders/${orderId}/payment/create`, token, { method: 'POST' });
 export const verifyOrderPayment = (orderId: string, token: string, payload: VerifyPaymentPayload) =>
   api<Order>(`/api/orders/${orderId}/payment/verify`, token, { method: 'POST', body: JSON.stringify(payload) });
+export const submitOrderUtr = (orderId: string, token: string, payload: SubmitUtrPayload) =>
+  api<Order>(`/api/orders/${orderId}/payment/submit-utr`, token, { method: 'POST', body: JSON.stringify(payload) });
+export const confirmOrderUtr = (
+  orderId: string,
+  token: string,
+  body: { approved: boolean; prep_minutes?: number; rejection_reason?: string },
+) => api<Order>(`/api/orders/${orderId}/payment/confirm-utr`, token, { method: 'POST', body: JSON.stringify(body) });

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
-import { api, createOrderPayment, getMenu, getPaymentConfig, verifyOrderPayment } from '../api';
+import { api, createOrderPayment, getMenu, getPaymentConfig, submitOrderUtr, verifyOrderPayment } from '../api';
 import { openRazorpayCheckout } from '../razorpay';
-import type { CampusGeoJSON, LiveSnapshot, MenuItem, Order, PaymentConfigInfo, PaymentOrderSession, Session, VerifyPaymentPayload } from '../types';
+import type { CampusGeoJSON, LiveSnapshot, MenuItem, Order, PaymentConfigInfo, PaymentOrderSession, Session, SubmitUtrPayload, VerifyPaymentPayload } from '../types';
 import OrderTrackerModal from './OrderTrackerModal';
 import UpiPaymentModal from './UpiPaymentModal';
 
@@ -49,7 +49,7 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
         return;
       }
       const paymentSession = await createOrderPayment(order.id, session.token);
-      if (paymentSession.mode === 'sandbox') {
+      if (paymentSession.mode === 'sandbox' || paymentSession.mode === 'direct_upi') {
         setPendingCheckout({ order, paymentSession });
         return;
       }
@@ -78,6 +78,22 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
       setTrackerId(paidOrderId);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Payment verification failed');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function submitDirectUtr(payload: SubmitUtrPayload) {
+    if (!pendingCheckout) return;
+    setBusy(true); setError('');
+    try {
+      await submitOrderUtr(pendingCheckout.order.id, session.token, payload);
+      const orderId = pendingCheckout.order.id;
+      setPendingCheckout(null);
+      await onRefresh();
+      setTrackerId(orderId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not submit UTR');
     } finally {
       setBusy(false);
     }
@@ -127,13 +143,15 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
                 Supports Google Pay, PhonePe, Paytm, BHIM &amp; UPI QR ·{' '}
                 {paymentConfig?.mode === 'razorpay'
                   ? <span className="font-bold text-emerald-700">Razorpay {paymentConfig.key_mode === 'live' ? 'Live' : 'Test'} Connected</span>
-                  : <span className="font-bold text-amber-700">Sandbox Mode</span>}
+                  : paymentConfig?.mode === 'direct_upi'
+                    ? <span className="font-bold text-teal-700">Direct UPI ({paymentConfig.merchant_vpa})</span>
+                    : <span className="font-bold text-amber-700">Sandbox Mode</span>}
               </p>
             </div>
           )}
         </section>
         <section className="rounded-2xl border border-slate-100 bg-white p-5 shadow-card"><div className="flex items-center justify-between"><h2 className="text-sm font-extrabold">Recent orders</h2><button onClick={() => void onRefresh()} className="text-[10px] font-bold text-swiggy-orange">Refresh</button></div>
-          <div className="mt-3 space-y-2">{orders.map((order) => <button key={order.id} onClick={() => setTrackerId(order.id)} className="flex w-full items-center justify-between gap-3 rounded-xl bg-slate-50 p-3 text-left hover:bg-orange-50"><span><span className="block text-xs font-extrabold">#{order.id} · {order.canteen}</span><span className="mt-1 block text-[10px] text-slate-500">{order.destination} · {order.payment_status === 'PAID' ? `Paid (${order.payment_app ?? 'UPI'})` : 'Unpaid'}</span></span><span className={`rounded-full px-2 py-1 text-[9px] font-extrabold ${order.status === 'CANCELLED' ? 'bg-red-100 text-red-700' : order.status === 'DELIVERED' ? 'bg-emerald-100 text-emerald-700' : 'bg-orange-100 text-orange-700'}`}>{order.status.replaceAll('_', ' ')}</span></button>)}{!orders.length && <p className="py-3 text-xs text-slate-400">Your placed orders will appear here.</p>}</div>
+          <div className="mt-3 space-y-2">{orders.map((order) => <button key={order.id} onClick={() => setTrackerId(order.id)} className="flex w-full items-center justify-between gap-3 rounded-xl bg-slate-50 p-3 text-left hover:bg-orange-50"><span><span className="block text-xs font-extrabold">#{order.id} · {order.canteen}</span><span className="mt-1 block text-[10px] text-slate-500">{order.destination} · {order.payment_status === 'PAID' ? `Paid (${order.payment_app ?? 'UPI'})` : order.payment_status === 'PENDING_VERIFICATION' ? `Verifying UTR ${order.payment_utr ?? ''}` : 'Unpaid'}</span></span><span className={`rounded-full px-2 py-1 text-[9px] font-extrabold ${order.status === 'CANCELLED' ? 'bg-red-100 text-red-700' : order.status === 'DELIVERED' ? 'bg-emerald-100 text-emerald-700' : 'bg-orange-100 text-orange-700'}`}>{order.status.replaceAll('_', ' ')}</span></button>)}{!orders.length && <p className="py-3 text-xs text-slate-400">Your placed orders will appear here.</p>}</div>
         </section>
       </aside>
     </div>
@@ -144,6 +162,7 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
         paymentSession={pendingCheckout.paymentSession}
         busy={busy}
         onConfirm={confirmSandboxPayment}
+        onSubmitUtr={submitDirectUtr}
         onClose={() => {
           if (!busy) {
             const orderId = pendingCheckout.order.id;

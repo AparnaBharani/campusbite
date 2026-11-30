@@ -7,17 +7,18 @@ export interface MenuItem { id: number; name: string; canteen: string; price: nu
 export interface OrderItem { item_id: number; name: string; quantity: number; unit_price: number; vegetarian: boolean }
 export interface Order {
   id: string; student: string; canteen: string; destination: string; items: OrderItem[]; total: number;
-  status: OrderStatus; cancel_reason: CancelReason | null; payment_status: 'UNPAID' | 'PAID'; paid_to: string | null;
+  status: OrderStatus; cancel_reason: CancelReason | null; payment_status: 'UNPAID' | 'PENDING_VERIFICATION' | 'PAID'; paid_to: string | null;
   payment_gateway?: string | null; payment_method?: string | null; payment_app?: string | null;
-  payment_id?: string | null; gateway_order_id?: string | null; upi_id?: string | null;
-  payment_mode?: 'razorpay' | 'sandbox' | null;
+  payment_id?: string | null; payment_utr?: string | null; payment_note?: string | null;
+  gateway_order_id?: string | null; upi_id?: string | null;
+  payment_mode?: 'razorpay' | 'direct_upi' | 'sandbox' | null;
   otp?: string; rider_id: string | null; rider_name: string | null; created_at: string; updated_at: string;
   rider_status: string | null; rider_accepted: boolean; rider_requested_at: number | null;
   prep_minutes: number; prep_duration_sec: number; prep_remaining_sec: number; prep_started_at: number | null;
   travel_eta_sec: number; total_eta_min: number; remaining_meters: number; pickup_remaining_meters: number; road_distance_m: number;
 }
 export interface PaymentOrderSession {
-  mode: 'razorpay' | 'sandbox';
+  mode: 'razorpay' | 'direct_upi' | 'sandbox';
   order_id: string;
   gateway_order_id: string;
   amount: number;
@@ -32,12 +33,19 @@ export interface PaymentOrderSession {
   sandbox_signature: string | null;
 }
 export interface PaymentConfigInfo {
-  mode: 'razorpay' | 'sandbox';
-  key_mode: 'test' | 'live' | 'sandbox';
+  mode: 'razorpay' | 'direct_upi' | 'sandbox';
+  key_mode: 'test' | 'live' | 'direct_upi' | 'sandbox';
   key_id_configured: boolean;
   merchant_name: string;
   merchant_vpa: string;
   supported_apps: string[];
+}
+export interface SubmitUtrPayload {
+  gateway_order_id: string;
+  session_token: string;
+  utr: string;
+  payment_app: string;
+  upi_id?: string;
 }
 export interface VerifyPaymentPayload {
   gateway_order_id: string;

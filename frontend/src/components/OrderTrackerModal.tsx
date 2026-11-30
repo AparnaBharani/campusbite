@@ -1,7 +1,7 @@
 import { useState } from 'react';
-import { api, createOrderPayment, verifyOrderPayment } from '../api';
+import { api, createOrderPayment, submitOrderUtr, verifyOrderPayment } from '../api';
 import { openRazorpayCheckout } from '../razorpay';
-import type { CampusGeoJSON, LiveSnapshot, Order, PaymentOrderSession, VerifyPaymentPayload } from '../types';
+import type { CampusGeoJSON, LiveSnapshot, Order, PaymentOrderSession, SubmitUtrPayload, VerifyPaymentPayload } from '../types';
 import Campus3DMap from './Campus3DMap';
 import UpiPaymentModal from './UpiPaymentModal';
 
@@ -37,11 +37,25 @@ export default function OrderTrackerModal({ token, order, orders, campus, live, 
     }
   }
 
+  async function submitDirectUtr(payload: SubmitUtrPayload) {
+    setBusy(true);
+    setError('');
+    try {
+      await submitOrderUtr(order.id, token, payload);
+      setSandboxSession(null);
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not submit UTR');
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function pay() {
     setBusy(true); setError('');
     try {
       const paymentSession = await createOrderPayment(order.id, token);
-      if (paymentSession.mode === 'sandbox') {
+      if (paymentSession.mode === 'sandbox' || paymentSession.mode === 'direct_upi') {
         setSandboxSession(paymentSession);
         setBusy(false);
         return;
@@ -89,7 +103,8 @@ export default function OrderTrackerModal({ token, order, orders, campus, live, 
             <span className={`text-[9px] font-bold leading-tight ${index <= progress ? 'text-slate-800' : 'text-slate-400'}`}>{step.label}</span>
           </div>)}
         </div>}
-        {canPayNow && <div className="rounded-xl border border-orange-100 bg-orange-50 p-4"><div className="flex flex-wrap items-center justify-between gap-2"><p className="text-xs font-semibold text-slate-700">{order.status === 'AVAILABLE_PENDING_PAYMENT' ? 'The canteen confirmed your food is available. Pay securely via UPI to dispatch Ravi.' : 'Complete your UPI payment now so kitchen prep & rider dispatch begin as soon as the canteen confirms.'}</p><span className="rounded-full bg-white px-2.5 py-1 text-[10px] font-extrabold text-slate-600">GPay · PhonePe · Paytm · UPI QR</span></div><div className="mt-3 flex flex-wrap items-center gap-2"><button disabled={busy} onClick={pay} className="rounded-xl bg-swiggy-orange px-5 py-3 text-sm font-extrabold text-white transition hover:bg-orange-600 disabled:opacity-60">{busy ? 'Opening UPI checkout…' : `Pay ₹${order.total} via UPI`}</button><button disabled={busy} onClick={() => void cancelUnpaidOrder()} className="rounded-xl border border-red-200 bg-white px-4 py-3 text-xs font-extrabold text-red-700 hover:bg-red-50 disabled:opacity-60">Cancel Order</button></div></div>}
+        {canPayNow && <div className="rounded-xl border border-orange-100 bg-orange-50 p-4">{order.payment_note && <div className="mb-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700">{order.payment_note}</div>}<div className="flex flex-wrap items-center justify-between gap-2"><p className="text-xs font-semibold text-slate-700">{order.status === 'AVAILABLE_PENDING_PAYMENT' ? 'The canteen confirmed your food is available. Pay securely via UPI to dispatch Ravi.' : 'Complete your UPI payment now so kitchen prep & rider dispatch begin as soon as the canteen confirms.'}</p><span className="rounded-full bg-white px-2.5 py-1 text-[10px] font-extrabold text-slate-600">GPay · PhonePe · Paytm · UPI QR</span></div><div className="mt-3 flex flex-wrap items-center gap-2"><button disabled={busy} onClick={pay} className="rounded-xl bg-swiggy-orange px-5 py-3 text-sm font-extrabold text-white transition hover:bg-orange-600 disabled:opacity-60">{busy ? 'Opening UPI checkout…' : `Pay ₹${order.total} via UPI`}</button><button disabled={busy} onClick={() => void cancelUnpaidOrder()} className="rounded-xl border border-red-200 bg-white px-4 py-3 text-xs font-extrabold text-red-700 hover:bg-red-50 disabled:opacity-60">Cancel Order</button></div></div>}
+        {order.payment_status === 'PENDING_VERIFICATION' && <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs font-semibold text-amber-950"><div className="font-extrabold">UPI Payment Pending Canteen Verification</div><p className="mt-1">UTR <span className="font-mono font-bold">{order.payment_utr}</span> ({order.payment_app ?? 'UPI'}) has been submitted. {order.canteen} is verifying the ₹{order.total} credit before dispatching the rider.</p></div>}
         {order.status === 'PLACED' && order.payment_status === 'PAID' && <div className="rounded-xl border border-blue-100 bg-blue-50 p-4 text-xs font-semibold text-blue-900">Waiting for {order.canteen} to confirm food availability and start kitchen preparation.</div>}
         {order.payment_status === 'PAID' && <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50/70 px-4 py-2.5 text-xs font-semibold text-emerald-900"><span>✓ Paid ₹{order.total} to {order.paid_to ?? order.canteen} via <strong>{order.payment_app ?? 'UPI'}</strong>{order.upi_id ? ` (${order.upi_id})` : ''}</span><span className="font-mono text-[10px] text-emerald-700">{order.payment_id ?? 'VERIFIED'}{order.payment_mode === 'sandbox' ? ' · SANDBOX' : ''}</span></div>}
         {order.status === 'PREPARING_AWAITING_RIDER' && <div className="rounded-xl border border-orange-100 bg-orange-50 p-4"><div className="text-sm font-extrabold text-slate-900">Arriving in {order.total_eta_min} min</div><p className="mt-1 text-xs font-semibold text-slate-700">Prep: {Math.ceil(order.prep_remaining_sec / 60)} min + Ride: {Math.ceil(order.travel_eta_sec / 60)} min{order.rider_accepted ? ` · ${order.rider_name ?? 'Ravi'} accepted` : ' · waiting for Ravi to accept'}</p></div>}
@@ -106,6 +121,7 @@ export default function OrderTrackerModal({ token, order, orders, campus, live, 
         paymentSession={sandboxSession}
         busy={busy}
         onConfirm={completeVerification}
+        onSubmitUtr={submitDirectUtr}
         onClose={() => !busy && setSandboxSession(null)}
       />
     )}

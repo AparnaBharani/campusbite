@@ -21,12 +21,14 @@ from models import (
     AcceptOrderRequest,
     CancelOrderRequest,
     CancelReason,
+    ConfirmUtrRequest,
     CreateOrderRequest,
     CreatePaymentResponse,
     LoginRequest,
     LoginResponse,
     OrderStatus,
     Role,
+    SubmitUtrRequest,
     VerifyOtpRequest,
     VerifyPaymentRequest,
 )
@@ -35,6 +37,7 @@ from payments import (
     fetch_razorpay_payment,
     get_payment_config,
     infer_upi_app,
+    is_plausible_utr,
     verify_razorpay_signature,
     verify_webhook_signature,
 )
@@ -245,7 +248,8 @@ async def create_order(body: CreateOrderRequest, account: Account = Depends(requ
              "total": sum(item["quantity"] * item["unit_price"] for item in selected) + 25,
              "status": OrderStatus.PLACED.value, "cancel_reason": None, "payment_status": "UNPAID",
              "paid_to": None, "payment_gateway": None, "payment_method": None, "payment_app": None,
-             "payment_id": None, "gateway_order_id": None, "upi_id": None, "payment_mode": None,
+             "payment_id": None, "payment_utr": None, "payment_note": None,
+             "gateway_order_id": None, "upi_id": None, "payment_mode": None,
              "otp": None, "rider_id": None, "rider_name": None,
              "rider_status": None, "rider_accepted": False, "rider_requested_at": None,
              "prep_minutes": 6, "prep_duration_sec": 360, "prep_remaining_sec": 0, "prep_started_at": None,
@@ -262,8 +266,8 @@ async def cancel_order(order_id: str, body: CancelOrderRequest, account: Account
     if account.role == Role.STUDENT:
         if order["status"] not in (OrderStatus.PLACED.value, OrderStatus.AVAILABLE_PENDING_PAYMENT.value):
             raise HTTPException(409, "You can only cancel an order before preparation starts")
-        if order["payment_status"] == "PAID":
-            raise HTTPException(409, "Paid orders can only be cancelled by the canteen or admin")
+        if order["payment_status"] != "UNPAID":
+            raise HTTPException(409, "Orders with submitted or verified payments can only be cancelled by the canteen or admin")
         reason = CancelReason.STUDENT_CANCELLED.value
     else:
         if order["status"] not in (OrderStatus.PLACED.value, OrderStatus.AVAILABLE_PENDING_PAYMENT.value, OrderStatus.PREPARING_AWAITING_RIDER.value):
@@ -372,6 +376,8 @@ async def create_order_payment(order_id: str, account: Account = Depends(require
     order = allowed_order(order_id, account, (Role.STUDENT,))
     if order["payment_status"] == "PAID":
         raise HTTPException(409, "This order has already been paid")
+    if order["payment_status"] == "PENDING_VERIFICATION":
+        raise HTTPException(409, "A UPI UTR has already been submitted and is awaiting canteen verification")
     if order["status"] not in (OrderStatus.PLACED.value, OrderStatus.AVAILABLE_PENDING_PAYMENT.value):
         raise HTTPException(409, "This order is not awaiting payment")
     if not simulator:
@@ -403,6 +409,8 @@ async def verify_order_payment(
         raise HTTPException(400, "Payment session does not match this order; please retry checkout")
 
     config = get_payment_config()
+    if config.mode == "direct_upi":
+        raise HTTPException(400, "Direct UPI payments require submitting your 12-digit UTR for canteen verification")
     if not verify_razorpay_signature(config.key_secret, body.gateway_order_id, body.payment_id, body.signature):
         raise HTTPException(400, "Payment signature verification failed")
 
@@ -490,11 +498,95 @@ async def razorpay_webhook(
     return {"status": "ok"}
 
 
+@app.post("/api/orders/{order_id}/payment/submit-utr")
+async def submit_order_utr(
+    order_id: str,
+    body: SubmitUtrRequest,
+    account: Account = Depends(require_role(Role.STUDENT)),
+) -> dict[str, Any]:
+    order = allowed_order(order_id, account, (Role.STUDENT,))
+    if order["payment_status"] == "PAID":
+        raise HTTPException(409, "This order has already been paid")
+    if order["status"] not in (OrderStatus.PLACED.value, OrderStatus.AVAILABLE_PENDING_PAYMENT.value):
+        raise HTTPException(409, "This order is not awaiting payment")
+
+    expected_gateway_order_id = order.get("gateway_order_id")
+    if not expected_gateway_order_id or expected_gateway_order_id != body.gateway_order_id:
+        raise HTTPException(400, "Payment session does not match this order; please retry checkout")
+
+    config = get_payment_config()
+    if config.mode != "direct_upi":
+        raise HTTPException(400, "Direct UPI UTR submission is only active in Direct UPI mode")
+    if not verify_razorpay_signature(config.key_secret, body.gateway_order_id, order["id"], body.session_token):
+        raise HTTPException(400, "Invalid payment session token; please reopen checkout")
+
+    utr = body.utr.strip()
+    if not is_plausible_utr(utr):
+        raise HTTPException(422, "Enter the genuine 12-digit UPI UTR / reference number from your UPI app")
+    if any(other.get("payment_utr") == utr and other["id"] != order_id for other in orders.values()):
+        raise HTTPException(409, "This UTR number has already been used for another order")
+
+    order.update(
+        payment_status="PENDING_VERIFICATION",
+        payment_gateway="direct_upi",
+        payment_method="upi",
+        payment_app=body.payment_app,
+        payment_utr=utr,
+        payment_id=f"UTR-{utr}",
+        payment_note=None,
+        upi_id=body.upi_id,
+        payment_mode="direct_upi",
+        updated_at=now_iso(),
+    )
+    await broadcast()
+    return order_view(order, account)
+
+
+@app.post("/api/orders/{order_id}/payment/confirm-utr")
+async def confirm_order_utr(
+    order_id: str,
+    body: ConfirmUtrRequest,
+    account: Account = Depends(require_role(Role.CANTEEN, Role.ADMIN)),
+) -> dict[str, Any]:
+    order = allowed_order(order_id, account, (Role.CANTEEN, Role.ADMIN), canteen_action=True)
+    if order["payment_status"] != "PENDING_VERIFICATION":
+        raise HTTPException(409, "This order does not have a pending UPI UTR to verify")
+    if order["status"] not in (OrderStatus.PLACED.value, OrderStatus.AVAILABLE_PENDING_PAYMENT.value):
+        raise HTTPException(409, "This order cannot verify payment in its current state")
+
+    if not body.approved:
+        order.update(
+            payment_status="UNPAID",
+            payment_utr=None,
+            payment_id=None,
+            payment_note=(body.rejection_reason or "").strip() or "Payment not received yet. Verify your 12-digit UTR and resubmit.",
+            updated_at=now_iso(),
+        )
+        await broadcast()
+        return order_view(order, account)
+
+    if order["status"] == OrderStatus.PLACED.value:
+        order.update(
+            prep_minutes=body.prep_minutes,
+            prep_duration_sec=body.prep_minutes * 60,
+            prep_remaining_sec=body.prep_minutes * 60,
+        )
+    order.update(
+        payment_status="PAID",
+        paid_to=order["canteen"],
+        payment_note=None,
+        updated_at=now_iso(),
+    )
+    _dispatch_paid_order(order)
+    await broadcast()
+    return order_view(order, account)
+
+
 @app.post("/api/orders/{order_id}/pay")
 async def pay_order(order_id: str, account: Account = Depends(require_role(Role.STUDENT))) -> dict[str, Any]:
     config = get_payment_config()
-    if config.mode == "razorpay":
-        raise HTTPException(400, "Complete Razorpay UPI checkout before confirming payment")
+    if config.mode in ("razorpay", "direct_upi"):
+        raise HTTPException(400, "Complete UPI checkout and verification to pay for this order")
     order = allowed_order(order_id, account, (Role.STUDENT,))
     gateway_order_id = order.get("gateway_order_id") or f"order_sbx_{order['id']}_{secrets.token_hex(4)}"
     await _finalize_paid_order(
