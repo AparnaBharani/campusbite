@@ -8,6 +8,12 @@ import UpiPaymentModal from './UpiPaymentModal';
 interface Props { session: Session; orders: Order[]; campus: CampusGeoJSON | null; live: LiveSnapshot | null; onRefresh: () => Promise<void> }
 const destinations = ['Amritam Gate', 'Vasishta Gate', 'Ganga Gate', 'Yagnavalkya Gate', 'Agasthya Bhavanam', 'Vasishta Bhavanam', 'Yagnavalkya Bhavanam', 'Mythreyi Bhavanam', 'Gargi Bhavanam', 'Academic Block 1 (AB1)', 'Academic Block 3 (AB3)'];
 const canteens = ['Main Canteen', 'IT Canteen', 'MBA Canteen'];
+const paymentOptions = [
+  { id: 'Google Pay', label: 'Google Pay', tab: 'apps' as const },
+  { id: 'PhonePe', label: 'PhonePe', tab: 'apps' as const },
+  { id: 'Paytm', label: 'Paytm', tab: 'apps' as const },
+  { id: 'UPI ID', label: 'UPI ID', tab: 'vpa' as const },
+];
 
 export default function StudentDashboard({ session, orders, campus, live, onRefresh }: Props) {
   const [menu, setMenu] = useState<MenuItem[]>([]); const [canteen, setCanteen] = useState(canteens[0]);
@@ -15,6 +21,8 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
   const [trackerId, setTrackerId] = useState<string | null>(null); const [error, setError] = useState(''); const [busy, setBusy] = useState(false);
   const [pendingCheckout, setPendingCheckout] = useState<{ order: Order; paymentSession: PaymentOrderSession } | null>(null);
   const [paymentConfig, setPaymentConfig] = useState<PaymentConfigInfo | null>(null);
+  const [selectedUpiOption, setSelectedUpiOption] = useState<string>('Google Pay');
+  const [customUpiId, setCustomUpiId] = useState('');
   useEffect(() => { getMenu().then(setMenu).catch((err) => setError(err.message)); }, []);
   useEffect(() => { getPaymentConfig(session.token).then(setPaymentConfig).catch(() => {}); }, [session.token]);
   const items = useMemo(() => menu.filter((item) => item.canteen === canteen && item.vegetarian && item.available), [menu, canteen]);
@@ -39,6 +47,13 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
 
   async function placeOrder(payNow: boolean) {
     if (!count || activeOrder) return;
+    if (payNow && selectedUpiOption === 'UPI ID') {
+      const cleaned = customUpiId.trim();
+      if (!cleaned.includes('@') || cleaned.includes(' ') || cleaned.length < 5) {
+        setError('Enter a valid UPI ID (for example: yourname@okicici) before paying.');
+        return;
+      }
+    }
     setBusy(true); setError('');
     let createdOrderId: string | null = null;
     try {
@@ -132,20 +147,47 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
               </button>
             </div>
           ) : (
-            <div className="mt-4 space-y-2">
+            <div className="mt-4 space-y-2.5">
+              <div>
+                <div className="text-[10px] font-extrabold uppercase tracking-wider text-slate-500">Pay via UPI</div>
+                <div className="mt-1.5 grid grid-cols-2 gap-1.5">
+                  {paymentOptions.map((opt) => {
+                    const active = selectedUpiOption === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setSelectedUpiOption(opt.id)}
+                        className={`rounded-xl border px-2.5 py-2 text-left text-[11px] font-extrabold transition ${
+                          active ? 'border-swiggy-orange bg-orange-50 text-swiggy-orange' : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                {selectedUpiOption === 'UPI ID' && (
+                  <input
+                    value={customUpiId}
+                    onChange={(event) => setCustomUpiId(event.target.value)}
+                    placeholder="yourname@okicici / @ybl"
+                    className="mt-2 w-full rounded-xl border border-slate-200 px-3 py-2 text-xs outline-none focus:border-swiggy-orange"
+                  />
+                )}
+              </div>
               <button disabled={!count || busy} onClick={() => void placeOrder(true)} className="w-full rounded-xl bg-swiggy-orange py-3 text-xs font-extrabold text-white transition hover:bg-orange-600 disabled:cursor-not-allowed disabled:opacity-40">
-                {busy ? 'Opening UPI checkout…' : count ? `PAY ₹${total} VIA UPI (GPAY / PHONEPE)` : 'PAY & PLACE ORDER'}
+                {busy ? 'Opening UPI checkout…' : count ? `PAY ₹${total} WITH ${selectedUpiOption.toUpperCase()}` : `PAY WITH ${selectedUpiOption.toUpperCase()}`}
               </button>
               <button disabled={!count || busy} onClick={() => void placeOrder(false)} className="w-full rounded-xl border border-slate-200 bg-white py-2.5 text-[11px] font-bold text-slate-600 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40">
                 Place order first (pay later)
               </button>
               <p className="text-center text-[9px] text-slate-400">
-                Supports Google Pay, PhonePe, Paytm, BHIM &amp; UPI QR ·{' '}
                 {paymentConfig?.mode === 'razorpay'
                   ? <span className="font-bold text-emerald-700">Razorpay {paymentConfig.key_mode === 'live' ? 'Live' : 'Test'} Connected</span>
                   : paymentConfig?.mode === 'direct_upi'
                     ? <span className="font-bold text-teal-700">Direct UPI ({paymentConfig.merchant_vpa})</span>
-                    : <span className="font-bold text-amber-700">Sandbox Mode</span>}
+                    : <span className="font-bold text-amber-700">In-App UPI Checkout · Add MERCHANT_UPI_VPA in backend/.env for real QR</span>}
               </p>
             </div>
           )}
@@ -161,6 +203,9 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
         order={pendingCheckout.order}
         paymentSession={pendingCheckout.paymentSession}
         busy={busy}
+        initialApp={selectedUpiOption === 'UPI ID' ? 'Google Pay' : selectedUpiOption}
+        initialTab={selectedUpiOption === 'UPI ID' ? 'vpa' : 'apps'}
+        initialUpiId={customUpiId}
         onConfirm={confirmSandboxPayment}
         onSubmitUtr={submitDirectUtr}
         onClose={() => {

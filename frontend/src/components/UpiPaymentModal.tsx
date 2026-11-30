@@ -6,6 +6,9 @@ interface Props {
   order: Order;
   paymentSession: PaymentOrderSession;
   busy: boolean;
+  initialApp?: string;
+  initialTab?: 'apps' | 'qr' | 'vpa';
+  initialUpiId?: string;
   onConfirm: (payload: VerifyPaymentPayload) => Promise<void>;
   onSubmitUtr?: (payload: SubmitUtrPayload) => Promise<void>;
   onClose: () => void;
@@ -18,11 +21,11 @@ const upiApps = [
   { id: 'BHIM UPI', label: 'BHIM / Any UPI', accent: 'bg-emerald-50 text-emerald-700 border-emerald-200', badge: 'B', scheme: 'upi://pay?' },
 ] as const;
 
-export default function UpiPaymentModal({ order, paymentSession, busy, onConfirm, onSubmitUtr, onClose }: Props) {
+export default function UpiPaymentModal({ order, paymentSession, busy, initialApp, initialTab, initialUpiId, onConfirm, onSubmitUtr, onClose }: Props) {
   const isDirectUpi = paymentSession.mode === 'direct_upi';
-  const [selectedApp, setSelectedApp] = useState<string>('Google Pay');
-  const [tab, setTab] = useState<'apps' | 'qr' | 'vpa'>(isDirectUpi ? 'qr' : 'apps');
-  const [upiId, setUpiId] = useState('');
+  const [selectedApp, setSelectedApp] = useState<string>(initialApp || 'Google Pay');
+  const [tab, setTab] = useState<'apps' | 'qr' | 'vpa'>(isDirectUpi ? 'qr' : (initialTab || 'apps'));
+  const [upiId, setUpiId] = useState(initialUpiId || '');
   const [utr, setUtr] = useState('');
   const [qrDataUrl, setQrDataUrl] = useState('');
   const [localError, setLocalError] = useState('');

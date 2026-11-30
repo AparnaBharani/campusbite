@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import math
+import os
 import secrets
 import time
 from contextlib import asynccontextmanager
@@ -135,7 +136,40 @@ def visible_orders(account: Account) -> list[dict[str, Any]]:
     return [order_view(item, account) for item in sorted(values, key=lambda item: item["created_at"], reverse=True)]
 
 
+def auto_progress_demo_orders() -> None:
+    if not isinstance(simulator, GpsSimulator):
+        return
+    if os.environ.get("AUTO_DISPATCH_DEMO", "true").strip().lower() == "false":
+        return
+    now = time.time()
+    for order in list(orders.values()):
+        if order["status"] != OrderStatus.PREPARING_AWAITING_RIDER.value:
+            continue
+        rider_id = order.get("rider_id")
+        if not rider_id:
+            continue
+        rider = simulator.riders.get(rider_id)
+        if not rider:
+            continue
+        requested_at = order.get("rider_requested_at") or now
+        if not order.get("rider_accepted") and (now - requested_at) >= 2.5:
+            simulator.accept_request(rider_id, order)
+            order.update(rider_accepted=True, rider_status="HEADING_TO_CANTEEN", updated_at=now_iso())
+            continue
+        deadline = order.get("prep_started_at")
+        prep_remaining = max(0, math.ceil(order["prep_duration_sec"] - (now - deadline))) if deadline else order["prep_duration_sec"]
+        if order.get("rider_accepted") and rider["status"] == "AT_CANTEEN" and prep_remaining == 0:
+            simulator.handover(rider_id, order)
+            order.update(
+                status=OrderStatus.OUT_FOR_DELIVERY.value,
+                prep_remaining_sec=0,
+                rider_status="OUT_FOR_DELIVERY",
+                updated_at=now_iso(),
+            )
+
+
 async def broadcast() -> None:
+    auto_progress_demo_orders()
     refresh_order_metrics()
     if not connections:
         return
@@ -280,7 +314,7 @@ async def cancel_order(order_id: str, body: CancelOrderRequest, account: Account
     return order_view(order, account)
 
 
-def _dispatch_paid_order(order: dict[str, Any]) -> None:
+def _dispatch_paid_order(order: dict[str, Any], *, fast_demo: bool = False) -> None:
     if not simulator:
         raise HTTPException(503, "Rider dispatch is starting; try again shortly")
     otp = new_delivery_otp()
@@ -290,6 +324,12 @@ def _dispatch_paid_order(order: dict[str, Any]) -> None:
         raise HTTPException(409, str(exc)) from exc
     distance = simulator.route_distance(order["canteen"], order["destination"])
     requested_at = time.time()
+    prep_duration_sec = order["prep_duration_sec"]
+    prep_minutes = order["prep_minutes"]
+    if fast_demo:
+        demo_sec = max(5, int(os.environ.get("DEMO_PREP_SECONDS", "12")))
+        prep_duration_sec = demo_sec
+        prep_minutes = max(1, math.ceil(demo_sec / 60))
     order.update(
         status=OrderStatus.PREPARING_AWAITING_RIDER.value,
         otp=otp,
@@ -298,11 +338,13 @@ def _dispatch_paid_order(order: dict[str, Any]) -> None:
         rider_status="RIDER_REQUESTED",
         rider_accepted=False,
         rider_requested_at=requested_at,
+        prep_minutes=prep_minutes,
+        prep_duration_sec=prep_duration_sec,
         prep_started_at=requested_at,
-        prep_remaining_sec=order["prep_duration_sec"],
+        prep_remaining_sec=prep_duration_sec,
         road_distance_m=int(round(distance)),
         travel_eta_sec=300,
-        total_eta_min=math.ceil((order["prep_duration_sec"] + 300) / 60),
+        total_eta_min=math.ceil((prep_duration_sec + 300) / 60),
         updated_at=now_iso(),
     )
 
@@ -341,6 +383,7 @@ async def _finalize_paid_order(
         return
     if order["status"] not in (OrderStatus.PLACED.value, OrderStatus.AVAILABLE_PENDING_PAYMENT.value):
         raise HTTPException(409, "This order is not awaiting payment")
+    was_placed = order["status"] == OrderStatus.PLACED.value
     order.update(
         payment_status="PAID",
         paid_to=order["canteen"],
@@ -353,7 +396,7 @@ async def _finalize_paid_order(
         payment_mode=payment_mode,
         updated_at=now_iso(),
     )
-    _dispatch_paid_order(order)
+    _dispatch_paid_order(order, fast_demo=was_placed)
     await broadcast()
 
 

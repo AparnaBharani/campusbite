@@ -22,7 +22,8 @@ export default function OrderTrackerModal({ token, order, orders, campus, live, 
   const [error, setError] = useState('');
   const [sandboxSession, setSandboxSession] = useState<PaymentOrderSession | null>(null);
   const statusProgress = order.status === 'CANCELLED' ? -1 : steps.reduce((last, step, index) => step.statuses.includes(order.status) ? index : last, 0);
-  const progress = order.status === 'CANCELLED' ? -1 : order.payment_status === 'PAID' ? Math.max(statusProgress, 3) : statusProgress;
+  const pickupBoost = order.status === 'PREPARING_AWAITING_RIDER' && order.rider_status === 'AT_CANTEEN' ? 4 : 0;
+  const progress = order.status === 'CANCELLED' ? -1 : order.payment_status === 'PAID' ? Math.max(statusProgress, pickupBoost, 3) : statusProgress;
 
   async function completeVerification(payload: VerifyPaymentPayload) {
     setBusy(true);
