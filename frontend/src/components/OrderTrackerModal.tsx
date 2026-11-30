@@ -1,7 +1,9 @@
 import { useState } from 'react';
-import { api } from '../api';
-import type { CampusGeoJSON, LiveSnapshot, Order } from '../types';
+import { api, createOrderPayment, verifyOrderPayment } from '../api';
+import { openRazorpayCheckout } from '../razorpay';
+import type { CampusGeoJSON, LiveSnapshot, Order, PaymentOrderSession, VerifyPaymentPayload } from '../types';
 import Campus3DMap from './Campus3DMap';
+import UpiPaymentModal from './UpiPaymentModal';
 
 interface Props { token: string; order: Order; orders: Order[]; campus: CampusGeoJSON | null; live: LiveSnapshot | null; onClose: () => void; onRefresh: () => Promise<void> }
 const steps = [
@@ -16,14 +18,60 @@ const steps = [
 ];
 
 export default function OrderTrackerModal({ token, order, orders, campus, live, onClose, onRefresh }: Props) {
-  const [busy, setBusy] = useState(false); const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [sandboxSession, setSandboxSession] = useState<PaymentOrderSession | null>(null);
   const progress = order.status === 'CANCELLED' ? -1 : steps.reduce((last, step, index) => step.statuses.includes(order.status) ? index : last, 0);
+
+  async function completeVerification(payload: VerifyPaymentPayload) {
+    setBusy(true);
+    setError('');
+    try {
+      await verifyOrderPayment(order.id, token, payload);
+      setSandboxSession(null);
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Payment verification failed');
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function pay() {
     setBusy(true); setError('');
-    try { await api(`/api/orders/${order.id}/pay`, token, { method: 'POST' }); await onRefresh(); }
-    catch (err) { setError(err instanceof Error ? err.message : 'Payment failed'); }
-    finally { setBusy(false); }
+    try {
+      const paymentSession = await createOrderPayment(order.id, token);
+      if (paymentSession.mode === 'sandbox') {
+        setSandboxSession(paymentSession);
+        setBusy(false);
+        return;
+      }
+      const verification = await openRazorpayCheckout(paymentSession, order.student);
+      await verifyOrderPayment(order.id, token, verification);
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Payment failed');
+    } finally {
+      setBusy(false);
+    }
   }
+
+  async function cancelUnpaidOrder() {
+    setBusy(true); setError('');
+    try {
+      await api(`/api/orders/${order.id}/cancel`, token, {
+        method: 'POST',
+        body: JSON.stringify({ reason: 'Cancelled by student' }),
+      });
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not cancel order');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const canPayNow = order.payment_status === 'UNPAID' && (order.status === 'PLACED' || order.status === 'AVAILABLE_PENDING_PAYMENT');
   return <div className="fixed inset-0 z-50 grid place-items-center bg-slate-950/55 p-3 backdrop-blur-sm" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
     <section role="dialog" aria-modal="true" aria-labelledby="tracker-title" className="flex max-h-[94vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl">
       <header className="flex items-center justify-between border-b border-slate-100 px-5 py-4 sm:px-7">
@@ -31,7 +79,7 @@ export default function OrderTrackerModal({ token, order, orders, campus, live, 
         <button onClick={onClose} aria-label="Close tracker" className="grid h-9 w-9 place-items-center rounded-full bg-slate-50 text-xl text-slate-500 hover:bg-slate-100">×</button>
       </header>
       <div className="space-y-5 overflow-y-auto p-5 sm:p-7">
-        {order.status === 'CANCELLED' ? <div className="rounded-2xl border border-red-200 bg-red-50 p-5 text-red-800"><div className="text-sm font-extrabold">Order cancelled by the campus canteen</div><p className="mt-1 text-sm">Reason: <strong>{order.cancel_reason}</strong></p><p className="mt-2 text-xs text-red-700">The delivery route has stopped. You have not been charged.</p></div> : null}
+        {order.status === 'CANCELLED' ? <div className="rounded-2xl border border-red-200 bg-red-50 p-5 text-red-800"><div className="text-sm font-extrabold">Order cancelled</div><p className="mt-1 text-sm">Reason: <strong>{order.cancel_reason}</strong></p><p className="mt-2 text-xs text-red-700">{order.payment_status === 'PAID' ? `Your UPI payment of ₹${order.total} will be refunded.` : 'The delivery route has stopped. You have not been charged.'}</p></div> : null}
         {order.status === 'DELIVERED' && <div className="rounded-2xl bg-emerald-50 p-4 text-sm font-extrabold text-emerald-800">🎉 Delivered to {order.destination}. Enjoy your meal!</div>}
         {['FOOD_RECEIVED', 'OUT_FOR_DELIVERY', 'ARRIVED_AT_HOSTEL', 'DELIVERED'].includes(order.status) && <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-extrabold text-emerald-800">✓ Delivery partner {order.rider_name ?? 'Ravi'} has received your food</div>}
         <div className="flex items-center justify-between gap-3 rounded-xl bg-slate-50 p-3 text-xs"><span className="font-semibold text-slate-600">{order.items.map((item) => `${item.name} × ${item.quantity}`).join(' · ')}</span><span className="shrink-0 text-sm font-extrabold">₹{order.total}</span></div>
@@ -41,7 +89,9 @@ export default function OrderTrackerModal({ token, order, orders, campus, live, 
             <span className={`text-[9px] font-bold leading-tight ${index <= progress ? 'text-slate-800' : 'text-slate-400'}`}>{step.label}</span>
           </div>)}
         </div>}
-        {order.status === 'AVAILABLE_PENDING_PAYMENT' && <div className="rounded-xl border border-orange-100 bg-orange-50 p-4"><p className="text-xs font-semibold text-slate-700">The canteen confirmed your food is available. Complete the demo payment to {order.canteen}.</p><button disabled={busy} onClick={pay} className="mt-3 rounded-xl bg-swiggy-orange px-5 py-3 text-sm font-extrabold text-white disabled:opacity-60">{busy ? 'Processing…' : `Pay ₹${order.total} to ${order.canteen}`}</button></div>}
+        {canPayNow && <div className="rounded-xl border border-orange-100 bg-orange-50 p-4"><div className="flex flex-wrap items-center justify-between gap-2"><p className="text-xs font-semibold text-slate-700">{order.status === 'AVAILABLE_PENDING_PAYMENT' ? 'The canteen confirmed your food is available. Pay securely via UPI to dispatch Ravi.' : 'Complete your UPI payment now so kitchen prep & rider dispatch begin as soon as the canteen confirms.'}</p><span className="rounded-full bg-white px-2.5 py-1 text-[10px] font-extrabold text-slate-600">GPay · PhonePe · Paytm · UPI QR</span></div><div className="mt-3 flex flex-wrap items-center gap-2"><button disabled={busy} onClick={pay} className="rounded-xl bg-swiggy-orange px-5 py-3 text-sm font-extrabold text-white transition hover:bg-orange-600 disabled:opacity-60">{busy ? 'Opening UPI checkout…' : `Pay ₹${order.total} via UPI`}</button><button disabled={busy} onClick={() => void cancelUnpaidOrder()} className="rounded-xl border border-red-200 bg-white px-4 py-3 text-xs font-extrabold text-red-700 hover:bg-red-50 disabled:opacity-60">Cancel Order</button></div></div>}
+        {order.status === 'PLACED' && order.payment_status === 'PAID' && <div className="rounded-xl border border-blue-100 bg-blue-50 p-4 text-xs font-semibold text-blue-900">Waiting for {order.canteen} to confirm food availability and start kitchen preparation.</div>}
+        {order.payment_status === 'PAID' && <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50/70 px-4 py-2.5 text-xs font-semibold text-emerald-900"><span>✓ Paid ₹{order.total} to {order.paid_to ?? order.canteen} via <strong>{order.payment_app ?? 'UPI'}</strong>{order.upi_id ? ` (${order.upi_id})` : ''}</span><span className="font-mono text-[10px] text-emerald-700">{order.payment_id ?? 'VERIFIED'}{order.payment_mode === 'sandbox' ? ' · SANDBOX' : ''}</span></div>}
         {order.status === 'PREPARING_AWAITING_RIDER' && <div className="rounded-xl border border-orange-100 bg-orange-50 p-4"><div className="text-sm font-extrabold text-slate-900">Arriving in {order.total_eta_min} min</div><p className="mt-1 text-xs font-semibold text-slate-700">Prep: {Math.ceil(order.prep_remaining_sec / 60)} min + Ride: {Math.ceil(order.travel_eta_sec / 60)} min{order.rider_accepted ? ` · ${order.rider_name ?? 'Ravi'} accepted` : ' · waiting for Ravi to accept'}</p></div>}
         {order.status === 'OUT_FOR_DELIVERY' && <div className="rounded-xl border border-emerald-100 bg-emerald-50 p-4"><div className="text-sm font-extrabold text-emerald-900">Reaching {order.destination} in {order.travel_eta_sec > 30 ? `${Math.ceil(order.travel_eta_sec / 60)} mins` : 'Arriving now'}</div><p className="mt-1 text-xs font-semibold text-emerald-800">{order.remaining_meters.toLocaleString()} m away</p></div>}
         {order.rider_accepted && order.status === 'PREPARING_AWAITING_RIDER' && <div className="text-sm font-bold text-blue-800">{order.rider_name ?? 'Ravi'} accepted your delivery request and is heading to the canteen.</div>}
@@ -50,5 +100,14 @@ export default function OrderTrackerModal({ token, order, orders, campus, live, 
         {order.status !== 'CANCELLED' && <Campus3DMap token={token} campus={campus} live={live} orders={orders} focusOrderId={order.id} />}
       </div>
     </section>
+    {sandboxSession && (
+      <UpiPaymentModal
+        order={order}
+        paymentSession={sandboxSession}
+        busy={busy}
+        onConfirm={completeVerification}
+        onClose={() => !busy && setSandboxSession(null)}
+      />
+    )}
   </div>;
 }

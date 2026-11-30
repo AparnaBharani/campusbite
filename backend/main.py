@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import secrets
@@ -10,13 +11,32 @@ from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
 
-from fastapi import Depends, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
 from auth import Account, SESSIONS, current_account, login, require_role
 from campus_map import CANTEENS, DESTINATIONS, CampusMap
 from gps_simulator import GpsSimulator
-from models import AcceptOrderRequest, CancelOrderRequest, CreateOrderRequest, LoginRequest, LoginResponse, OrderStatus, Role, VerifyOtpRequest
+from models import (
+    AcceptOrderRequest,
+    CancelOrderRequest,
+    CancelReason,
+    CreateOrderRequest,
+    CreatePaymentResponse,
+    LoginRequest,
+    LoginResponse,
+    OrderStatus,
+    Role,
+    VerifyOtpRequest,
+    VerifyPaymentRequest,
+)
+from payments import (
+    create_gateway_order,
+    fetch_razorpay_payment,
+    get_payment_config,
+    verify_razorpay_signature,
+    verify_webhook_signature,
+)
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("campusbite")
@@ -196,6 +216,16 @@ async def get_orders(account: Account = Depends(current_account)) -> list[dict[s
 
 @app.post("/api/orders")
 async def create_order(body: CreateOrderRequest, account: Account = Depends(require_role(Role.STUDENT))) -> dict[str, Any]:
+    terminal_statuses = (OrderStatus.DELIVERED.value, OrderStatus.CANCELLED.value)
+    active_order = next(
+        (item for item in orders.values() if item["student"] == account.credential and item["status"] not in terminal_statuses),
+        None,
+    )
+    if active_order:
+        raise HTTPException(
+            409,
+            f"You already have an active order (#{active_order['id']}). Only one active order is allowed at a time.",
+        )
     if body.canteen not in CANTEENS:
         raise HTTPException(422, "Choose a listed campus canteen")
     if body.destination not in DESTINATIONS:
@@ -213,7 +243,9 @@ async def create_order(body: CreateOrderRequest, account: Account = Depends(requ
              "destination": body.destination, "items": selected,
              "total": sum(item["quantity"] * item["unit_price"] for item in selected) + 25,
              "status": OrderStatus.PLACED.value, "cancel_reason": None, "payment_status": "UNPAID",
-             "paid_to": None, "otp": None, "rider_id": None, "rider_name": None,
+             "paid_to": None, "payment_gateway": None, "payment_method": None, "payment_app": None,
+             "payment_id": None, "gateway_order_id": None, "upi_id": None, "payment_mode": None,
+             "otp": None, "rider_id": None, "rider_name": None,
              "rider_status": None, "rider_accepted": False, "rider_requested_at": None,
              "prep_minutes": 6, "prep_duration_sec": 360, "prep_remaining_sec": 0, "prep_started_at": None,
              "travel_eta_sec": 0, "total_eta_min": 0, "remaining_meters": 0, "pickup_remaining_meters": 0, "road_distance_m": 0,
@@ -224,33 +256,26 @@ async def create_order(body: CreateOrderRequest, account: Account = Depends(requ
 
 
 @app.post("/api/orders/{order_id}/cancel")
-async def cancel_order(order_id: str, body: CancelOrderRequest, account: Account = Depends(require_role(Role.CANTEEN, Role.ADMIN))) -> dict[str, Any]:
-    order = allowed_order(order_id, account, (Role.CANTEEN, Role.ADMIN), canteen_action=True)
-    if order["status"] not in (OrderStatus.PLACED.value, OrderStatus.AVAILABLE_PENDING_PAYMENT.value, OrderStatus.PREPARING_AWAITING_RIDER.value):
-        raise HTTPException(409, "An order can only be cancelled before handover to the rider")
-    order.update(status=OrderStatus.CANCELLED.value, cancel_reason=body.reason.value, updated_at=now_iso())
+async def cancel_order(order_id: str, body: CancelOrderRequest, account: Account = Depends(require_role(Role.CANTEEN, Role.ADMIN, Role.STUDENT))) -> dict[str, Any]:
+    order = allowed_order(order_id, account, (Role.CANTEEN, Role.ADMIN, Role.STUDENT), canteen_action=True)
+    if account.role == Role.STUDENT:
+        if order["status"] not in (OrderStatus.PLACED.value, OrderStatus.AVAILABLE_PENDING_PAYMENT.value):
+            raise HTTPException(409, "You can only cancel an order before preparation starts")
+        if order["payment_status"] == "PAID":
+            raise HTTPException(409, "Paid orders can only be cancelled by the canteen or admin")
+        reason = CancelReason.STUDENT_CANCELLED.value
+    else:
+        if order["status"] not in (OrderStatus.PLACED.value, OrderStatus.AVAILABLE_PENDING_PAYMENT.value, OrderStatus.PREPARING_AWAITING_RIDER.value):
+            raise HTTPException(409, "An order can only be cancelled before handover to the rider")
+        reason = body.reason.value
+    order.update(status=OrderStatus.CANCELLED.value, cancel_reason=reason, updated_at=now_iso())
     if simulator and order.get("rider_id"):
         simulator.release(order["rider_id"])
     await broadcast()
     return order_view(order, account)
 
 
-@app.post("/api/orders/{order_id}/accept")
-async def accept_order(order_id: str, body: AcceptOrderRequest = AcceptOrderRequest(), account: Account = Depends(require_role(Role.CANTEEN, Role.ADMIN))) -> dict[str, Any]:
-    order = allowed_order(order_id, account, (Role.CANTEEN, Role.ADMIN), canteen_action=True)
-    if order["status"] != OrderStatus.PLACED.value:
-        raise HTTPException(409, "Only placed orders can be accepted")
-    order.update(status=OrderStatus.AVAILABLE_PENDING_PAYMENT.value, prep_minutes=body.prep_minutes,
-                 prep_duration_sec=body.prep_minutes * 60, prep_remaining_sec=body.prep_minutes * 60, updated_at=now_iso())
-    await broadcast()
-    return order_view(order, account)
-
-
-@app.post("/api/orders/{order_id}/pay")
-async def pay_order(order_id: str, account: Account = Depends(require_role(Role.STUDENT))) -> dict[str, Any]:
-    order = allowed_order(order_id, account, (Role.STUDENT,))
-    if order["status"] != OrderStatus.AVAILABLE_PENDING_PAYMENT.value:
-        raise HTTPException(409, "The canteen must confirm food availability before payment")
+def _dispatch_paid_order(order: dict[str, Any]) -> None:
     if not simulator:
         raise HTTPException(503, "Rider dispatch is starting; try again shortly")
     otp = new_delivery_otp()
@@ -260,13 +285,217 @@ async def pay_order(order_id: str, account: Account = Depends(require_role(Role.
         raise HTTPException(409, str(exc)) from exc
     distance = simulator.route_distance(order["canteen"], order["destination"])
     requested_at = time.time()
-    order.update(status=OrderStatus.PREPARING_AWAITING_RIDER.value, payment_status="PAID", paid_to=order["canteen"],
-                 otp=otp, rider_id=rider_id,
-                 rider_name=simulator.riders[rider_id]["name"], rider_status="RIDER_REQUESTED",
-                 rider_accepted=False, rider_requested_at=requested_at, prep_started_at=requested_at,
-                 prep_remaining_sec=order["prep_duration_sec"], road_distance_m=int(round(distance)),
-                 travel_eta_sec=300, total_eta_min=math.ceil((order["prep_duration_sec"] + 300) / 60), updated_at=now_iso())
+    order.update(
+        status=OrderStatus.PREPARING_AWAITING_RIDER.value,
+        otp=otp,
+        rider_id=rider_id,
+        rider_name=simulator.riders[rider_id]["name"],
+        rider_status="RIDER_REQUESTED",
+        rider_accepted=False,
+        rider_requested_at=requested_at,
+        prep_started_at=requested_at,
+        prep_remaining_sec=order["prep_duration_sec"],
+        road_distance_m=int(round(distance)),
+        travel_eta_sec=300,
+        total_eta_min=math.ceil((order["prep_duration_sec"] + 300) / 60),
+        updated_at=now_iso(),
+    )
+
+
+@app.post("/api/orders/{order_id}/accept")
+async def accept_order(order_id: str, body: AcceptOrderRequest = AcceptOrderRequest(), account: Account = Depends(require_role(Role.CANTEEN, Role.ADMIN))) -> dict[str, Any]:
+    order = allowed_order(order_id, account, (Role.CANTEEN, Role.ADMIN), canteen_action=True)
+    if order["status"] != OrderStatus.PLACED.value:
+        raise HTTPException(409, "Only placed orders can be accepted")
+    order.update(
+        prep_minutes=body.prep_minutes,
+        prep_duration_sec=body.prep_minutes * 60,
+        prep_remaining_sec=body.prep_minutes * 60,
+        updated_at=now_iso(),
+    )
+    if order["payment_status"] == "PAID":
+        _dispatch_paid_order(order)
+    else:
+        order.update(status=OrderStatus.AVAILABLE_PENDING_PAYMENT.value)
     await broadcast()
+    return order_view(order, account)
+
+
+async def _finalize_paid_order(
+    order: dict[str, Any],
+    *,
+    payment_gateway: str,
+    payment_method: str,
+    payment_app: str | None,
+    payment_id: str,
+    gateway_order_id: str,
+    upi_id: str | None,
+    payment_mode: str,
+) -> None:
+    if order["payment_status"] == "PAID":
+        return
+    if order["status"] not in (OrderStatus.PLACED.value, OrderStatus.AVAILABLE_PENDING_PAYMENT.value):
+        raise HTTPException(409, "This order is not awaiting payment")
+    order.update(
+        payment_status="PAID",
+        paid_to=order["canteen"],
+        payment_gateway=payment_gateway,
+        payment_method=payment_method,
+        payment_app=payment_app,
+        payment_id=payment_id,
+        gateway_order_id=gateway_order_id,
+        upi_id=upi_id,
+        payment_mode=payment_mode,
+        updated_at=now_iso(),
+    )
+    if order["status"] == OrderStatus.AVAILABLE_PENDING_PAYMENT.value:
+        _dispatch_paid_order(order)
+    await broadcast()
+
+
+@app.get("/api/payments/config")
+async def payment_config(_: Account = Depends(current_account)) -> dict[str, Any]:
+    config = get_payment_config()
+    return {
+        "mode": config.mode,
+        "key_id_configured": bool(config.key_id),
+        "merchant_name": config.merchant_name,
+        "merchant_vpa": config.merchant_vpa,
+        "supported_apps": ["Google Pay", "PhonePe", "Paytm", "BHIM UPI", "UPI QR / ID"],
+    }
+
+
+@app.post("/api/orders/{order_id}/payment/create", response_model=CreatePaymentResponse)
+async def create_order_payment(order_id: str, account: Account = Depends(require_role(Role.STUDENT))) -> dict[str, Any]:
+    order = allowed_order(order_id, account, (Role.STUDENT,))
+    if order["payment_status"] == "PAID":
+        raise HTTPException(409, "This order has already been paid")
+    if order["status"] not in (OrderStatus.PLACED.value, OrderStatus.AVAILABLE_PENDING_PAYMENT.value):
+        raise HTTPException(409, "This order is not awaiting payment")
+    if not simulator:
+        raise HTTPException(503, "Rider dispatch is starting; try again shortly")
+    config = get_payment_config()
+    payload = await create_gateway_order(order, config)
+    order.update(
+        gateway_order_id=payload["gateway_order_id"],
+        payment_mode=payload["mode"],
+        updated_at=now_iso(),
+    )
+    return payload
+
+
+@app.post("/api/orders/{order_id}/payment/verify")
+async def verify_order_payment(
+    order_id: str,
+    body: VerifyPaymentRequest,
+    account: Account = Depends(require_role(Role.STUDENT)),
+) -> dict[str, Any]:
+    order = allowed_order(order_id, account, (Role.STUDENT,))
+    if order["payment_status"] == "PAID" and order.get("payment_id") == body.payment_id:
+        return order_view(order, account)
+    if order["status"] not in (OrderStatus.PLACED.value, OrderStatus.AVAILABLE_PENDING_PAYMENT.value):
+        raise HTTPException(409, "This order is not awaiting payment")
+
+    expected_gateway_order_id = order.get("gateway_order_id")
+    if not expected_gateway_order_id or expected_gateway_order_id != body.gateway_order_id:
+        raise HTTPException(400, "Payment session does not match this order; please retry checkout")
+
+    config = get_payment_config()
+    if not verify_razorpay_signature(config.key_secret, body.gateway_order_id, body.payment_id, body.signature):
+        raise HTTPException(400, "Payment signature verification failed")
+
+    payment_method = "upi"
+    payment_app = body.payment_app or "UPI"
+    upi_id = body.upi_id
+
+    if config.mode == "razorpay":
+        rzp_payment = await fetch_razorpay_payment(body.payment_id, config)
+        if rzp_payment:
+            if rzp_payment.get("order_id") and rzp_payment.get("order_id") != body.gateway_order_id:
+                raise HTTPException(400, "Razorpay payment belongs to a different order")
+            if rzp_payment.get("status") not in ("captured", "authorized"):
+                raise HTTPException(402, f"Payment is not completed (status: {rzp_payment.get('status')})")
+            payment_method = str(rzp_payment.get("method") or "upi")
+            upi_id = rzp_payment.get("vpa") or upi_id
+            if not body.payment_app:
+                payment_app = str(rzp_payment.get("wallet") or rzp_payment.get("bank") or payment_method.upper())
+
+    await _finalize_paid_order(
+        order,
+        payment_gateway="razorpay" if config.mode == "razorpay" else "razorpay_sandbox",
+        payment_method=payment_method,
+        payment_app=payment_app,
+        payment_id=body.payment_id,
+        gateway_order_id=body.gateway_order_id,
+        upi_id=upi_id,
+        payment_mode=config.mode,
+    )
+    return order_view(order, account)
+
+
+@app.post("/api/payments/razorpay/webhook")
+async def razorpay_webhook(
+    request: Request,
+    x_razorpay_signature: str | None = Header(default=None),
+) -> dict[str, str]:
+    config = get_payment_config()
+    if not config.webhook_secret:
+        raise HTTPException(503, "RAZORPAY_WEBHOOK_SECRET is not configured")
+    if not x_razorpay_signature:
+        raise HTTPException(400, "Missing X-Razorpay-Signature header")
+
+    raw_body = await request.body()
+    if not verify_webhook_signature(config.webhook_secret, raw_body, x_razorpay_signature):
+        raise HTTPException(400, "Invalid Razorpay webhook signature")
+
+    event = json.loads(raw_body.decode("utf-8"))
+    event_name = event.get("event")
+    if event_name not in ("payment.captured", "order.paid"):
+        return {"status": "ignored"}
+
+    payment_entity = event.get("payload", {}).get("payment", {}).get("entity", {})
+    gateway_order_id = payment_entity.get("order_id") or event.get("payload", {}).get("order", {}).get("entity", {}).get("id")
+    notes = payment_entity.get("notes") or {}
+    campus_order_id = notes.get("campus_order_id") if isinstance(notes, dict) else None
+
+    target_order = orders.get(campus_order_id) if campus_order_id else None
+    if not target_order and gateway_order_id:
+        target_order = next((item for item in orders.values() if item.get("gateway_order_id") == gateway_order_id), None)
+
+    if not target_order:
+        return {"status": "order_not_found"}
+
+    if target_order["payment_status"] != "PAID" and target_order["status"] in (OrderStatus.PLACED.value, OrderStatus.AVAILABLE_PENDING_PAYMENT.value):
+        await _finalize_paid_order(
+            target_order,
+            payment_gateway="razorpay",
+            payment_method=str(payment_entity.get("method") or "upi"),
+            payment_app=str(payment_entity.get("wallet") or payment_entity.get("bank") or "UPI"),
+            payment_id=str(payment_entity.get("id") or f"pay_wh_{secrets.token_hex(6)}"),
+            gateway_order_id=str(gateway_order_id or target_order.get("gateway_order_id") or ""),
+            upi_id=payment_entity.get("vpa"),
+            payment_mode="razorpay",
+        )
+    return {"status": "ok"}
+
+
+@app.post("/api/orders/{order_id}/pay")
+async def pay_order(order_id: str, account: Account = Depends(require_role(Role.STUDENT))) -> dict[str, Any]:
+    config = get_payment_config()
+    if config.mode == "razorpay":
+        raise HTTPException(400, "Complete Razorpay UPI checkout before confirming payment")
+    order = allowed_order(order_id, account, (Role.STUDENT,))
+    gateway_order_id = order.get("gateway_order_id") or f"order_sbx_{order['id']}_{secrets.token_hex(4)}"
+    await _finalize_paid_order(
+        order,
+        payment_gateway="razorpay_sandbox",
+        payment_method="upi",
+        payment_app="Sandbox UPI",
+        payment_id=f"pay_sbx_{secrets.token_hex(6)}",
+        gateway_order_id=gateway_order_id,
+        upi_id=None,
+        payment_mode="sandbox",
+    )
     return order_view(order, account)
 
 

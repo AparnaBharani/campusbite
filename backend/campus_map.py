@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +14,14 @@ from shapely import wkt
 
 log = logging.getLogger(__name__)
 CENTER = (10.9027, 76.9006)
-CACHE = Path(__file__).parent / "cache"
+CACHE = Path(
+    os.environ.get("CAMPUS_MAP_CACHE_DIR")
+    or (
+        Path(tempfile.gettempdir()) / "campus-connect-map"
+        if os.environ.get("VERCEL")
+        else Path(__file__).parent / "cache"
+    )
+)
 GRAPH_FILE = CACHE / "amrita_graph.graphml"
 ROADS_FILE = CACHE / "amrita_roads.geojson"
 BUILDINGS_FILE = CACHE / "amrita_buildings.geojson"

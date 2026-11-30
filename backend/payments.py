@@ -1,0 +1,221 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import hmac
+import json
+import logging
+import os
+import secrets
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from fastapi import HTTPException
+
+log = logging.getLogger("campusbite.payments")
+
+_SANDBOX_FALLBACK_SECRET = secrets.token_hex(32)
+_ENV_LOADED = False
+
+
+def load_local_env() -> None:
+    """Load key=value pairs from backend/.env or root .env without overriding existing env vars."""
+    global _ENV_LOADED
+    if _ENV_LOADED:
+        return
+    _ENV_LOADED = True
+    backend_dir = Path(__file__).resolve().parent
+    for env_path in (backend_dir / ".env", backend_dir.parent / ".env"):
+        if not env_path.is_file():
+            continue
+        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            key = key.strip()
+            value = value.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = value
+
+
+@dataclass(frozen=True)
+class PaymentConfig:
+    mode: str  # "razorpay" | "sandbox"
+    key_id: str | None
+    key_secret: str
+    webhook_secret: str | None
+    merchant_name: str
+    merchant_vpa: str
+
+
+def get_payment_config() -> PaymentConfig:
+    load_local_env()
+    key_id = os.environ.get("RAZORPAY_KEY_ID", "").strip() or None
+    key_secret = os.environ.get("RAZORPAY_KEY_SECRET", "").strip()
+    webhook_secret = os.environ.get("RAZORPAY_WEBHOOK_SECRET", "").strip() or None
+    merchant_name = os.environ.get("MERCHANT_NAME", "").strip() or "Campus Connect · Amrita"
+    merchant_vpa = os.environ.get("MERCHANT_UPI_VPA", "").strip() or "campusbite@okicici"
+
+    if key_id and key_secret:
+        return PaymentConfig(
+            mode="razorpay",
+            key_id=key_id,
+            key_secret=key_secret,
+            webhook_secret=webhook_secret,
+            merchant_name=merchant_name,
+            merchant_vpa=merchant_vpa,
+        )
+
+    sandbox_secret = os.environ.get("SANDBOX_PAYMENT_SECRET", "").strip() or _SANDBOX_FALLBACK_SECRET
+    return PaymentConfig(
+        mode="sandbox",
+        key_id=None,
+        key_secret=sandbox_secret,
+        webhook_secret=webhook_secret,
+        merchant_name=merchant_name,
+        merchant_vpa=merchant_vpa,
+    )
+
+
+def build_upi_uri(merchant_vpa: str, merchant_name: str, amount_inr: int, order_id: str, canteen: str) -> str:
+    params = urllib.parse.urlencode(
+        {
+            "pa": merchant_vpa,
+            "pn": merchant_name,
+            "tr": order_id,
+            "tn": f"Order {order_id} - {canteen}",
+            "am": f"{amount_inr:.2f}",
+            "cu": "INR",
+        }
+    )
+    return f"upi://pay?{params}"
+
+
+def sign_razorpay_payload(secret: str, gateway_order_id: str, payment_id: str) -> str:
+    message = f"{gateway_order_id}|{payment_id}".encode("utf-8")
+    return hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
+
+
+def verify_razorpay_signature(secret: str, gateway_order_id: str, payment_id: str, signature: str) -> bool:
+    expected = sign_razorpay_payload(secret, gateway_order_id, payment_id)
+    return secrets.compare_digest(expected, signature.strip())
+
+
+def verify_webhook_signature(secret: str, raw_body: bytes, signature: str) -> bool:
+    expected = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+    return secrets.compare_digest(expected, signature.strip())
+
+
+def _razorpay_request(method: str, path: str, key_id: str, key_secret: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    url = f"https://api.razorpay.com/v1{path}"
+    auth = base64.b64encode(f"{key_id}:{key_secret}".encode("utf-8")).decode("ascii")
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method=method,
+        headers={
+            "Authorization": f"Basic {auth}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="ignore")
+        log.warning("Razorpay API error %s %s: %s", exc.code, path, body)
+        detail = "Payment gateway error"
+        try:
+            err_json = json.loads(body)
+            desc = err_json.get("error", {}).get("description")
+            if isinstance(desc, str) and desc:
+                detail = desc
+        except Exception:
+            pass
+        raise HTTPException(502, f"Razorpay error: {detail}") from exc
+    except urllib.error.URLError as exc:
+        log.warning("Razorpay network error %s: %s", path, exc)
+        raise HTTPException(502, "Could not reach Razorpay API; check internet connection") from exc
+
+
+async def create_gateway_order(order: dict[str, Any], config: PaymentConfig) -> dict[str, Any]:
+    amount_inr = int(order["total"])
+    amount_paise = amount_inr * 100
+    upi_uri = build_upi_uri(config.merchant_vpa, config.merchant_name, amount_inr, order["id"], order["canteen"])
+
+    if config.mode == "razorpay" and config.key_id:
+        rzp_order = await asyncio.to_thread(
+            _razorpay_request,
+            "POST",
+            "/orders",
+            config.key_id,
+            config.key_secret,
+            {
+                "amount": amount_paise,
+                "currency": "INR",
+                "receipt": order["id"],
+                "payment_capture": 1,
+                "notes": {
+                    "campus_order_id": order["id"],
+                    "canteen": order["canteen"],
+                    "student": order["student"],
+                },
+            },
+        )
+        return {
+            "mode": "razorpay",
+            "order_id": order["id"],
+            "gateway_order_id": rzp_order["id"],
+            "amount": amount_paise,
+            "amount_inr": amount_inr,
+            "currency": "INR",
+            "key_id": config.key_id,
+            "merchant_name": config.merchant_name,
+            "description": f"Order #{order['id']} · {order['canteen']}",
+            "upi_uri": upi_uri,
+            "merchant_vpa": config.merchant_vpa,
+            "sandbox_payment_id": None,
+            "sandbox_signature": None,
+        }
+
+    gateway_order_id = f"order_sbx_{order['id']}_{secrets.token_hex(4)}"
+    sandbox_payment_id = f"pay_sbx_{secrets.token_hex(6)}"
+    sandbox_signature = sign_razorpay_payload(config.key_secret, gateway_order_id, sandbox_payment_id)
+    return {
+        "mode": "sandbox",
+        "order_id": order["id"],
+        "gateway_order_id": gateway_order_id,
+        "amount": amount_paise,
+        "amount_inr": amount_inr,
+        "currency": "INR",
+        "key_id": None,
+        "merchant_name": config.merchant_name,
+        "description": f"Order #{order['id']} · {order['canteen']}",
+        "upi_uri": upi_uri,
+        "merchant_vpa": config.merchant_vpa,
+        "sandbox_payment_id": sandbox_payment_id,
+        "sandbox_signature": sandbox_signature,
+    }
+
+
+async def fetch_razorpay_payment(payment_id: str, config: PaymentConfig) -> dict[str, Any] | None:
+    if config.mode != "razorpay" or not config.key_id:
+        return None
+    try:
+        return await asyncio.to_thread(
+            _razorpay_request,
+            "GET",
+            f"/payments/{urllib.parse.quote(payment_id, safe='')}",
+            config.key_id,
+            config.key_secret,
+        )
+    except HTTPException:
+        return None

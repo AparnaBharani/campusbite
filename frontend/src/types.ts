@@ -8,10 +8,35 @@ export interface OrderItem { item_id: number; name: string; quantity: number; un
 export interface Order {
   id: string; student: string; canteen: string; destination: string; items: OrderItem[]; total: number;
   status: OrderStatus; cancel_reason: CancelReason | null; payment_status: 'UNPAID' | 'PAID'; paid_to: string | null;
+  payment_gateway?: string | null; payment_method?: string | null; payment_app?: string | null;
+  payment_id?: string | null; gateway_order_id?: string | null; upi_id?: string | null;
+  payment_mode?: 'razorpay' | 'sandbox' | null;
   otp?: string; rider_id: string | null; rider_name: string | null; created_at: string; updated_at: string;
   rider_status: string | null; rider_accepted: boolean; rider_requested_at: number | null;
   prep_minutes: number; prep_duration_sec: number; prep_remaining_sec: number; prep_started_at: number | null;
   travel_eta_sec: number; total_eta_min: number; remaining_meters: number; pickup_remaining_meters: number; road_distance_m: number;
+}
+export interface PaymentOrderSession {
+  mode: 'razorpay' | 'sandbox';
+  order_id: string;
+  gateway_order_id: string;
+  amount: number;
+  amount_inr: number;
+  currency: string;
+  key_id: string | null;
+  merchant_name: string;
+  description: string;
+  upi_uri: string;
+  merchant_vpa: string;
+  sandbox_payment_id: string | null;
+  sandbox_signature: string | null;
+}
+export interface VerifyPaymentPayload {
+  gateway_order_id: string;
+  payment_id: string;
+  signature: string;
+  payment_app?: string;
+  upi_id?: string;
 }
 export interface Rider { id: string; name: string; status: string; position: [number, number]; bearing: number; speed_kmh: number; order_id: string | null; route: [number, number][] }
 export interface LiveRoute { order_id: string; rider_id: string; coordinates: [number, number][] }

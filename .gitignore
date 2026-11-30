@@ -1,5 +1,7 @@
 node_modules/
 .env
+backend/.env
+**/.env.local
 coverage/
 npm-debug.log*
 .cache/

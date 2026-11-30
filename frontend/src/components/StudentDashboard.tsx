@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
-import { api, getMenu } from '../api';
-import type { CampusGeoJSON, LiveSnapshot, MenuItem, Order, Session } from '../types';
+import { api, createOrderPayment, getMenu, verifyOrderPayment } from '../api';
+import { openRazorpayCheckout } from '../razorpay';
+import type { CampusGeoJSON, LiveSnapshot, MenuItem, Order, PaymentOrderSession, Session, VerifyPaymentPayload } from '../types';
 import OrderTrackerModal from './OrderTrackerModal';
+import UpiPaymentModal from './UpiPaymentModal';
 
 interface Props { session: Session; orders: Order[]; campus: CampusGeoJSON | null; live: LiveSnapshot | null; onRefresh: () => Promise<void> }
 const destinations = ['Amritam Gate', 'Vasishta Gate', 'Ganga Gate', 'Yagnavalkya Gate', 'Agasthya Bhavanam', 'Vasishta Bhavanam', 'Yagnavalkya Bhavanam', 'Mythreyi Bhavanam', 'Gargi Bhavanam', 'Academic Block 1 (AB1)', 'Academic Block 3 (AB3)'];
@@ -11,20 +13,69 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
   const [menu, setMenu] = useState<MenuItem[]>([]); const [canteen, setCanteen] = useState(canteens[0]);
   const [destination, setDestination] = useState(destinations[0]); const [cart, setCart] = useState<Record<number, number>>({});
   const [trackerId, setTrackerId] = useState<string | null>(null); const [error, setError] = useState(''); const [busy, setBusy] = useState(false);
+  const [pendingCheckout, setPendingCheckout] = useState<{ order: Order; paymentSession: PaymentOrderSession } | null>(null);
   useEffect(() => { getMenu().then(setMenu).catch((err) => setError(err.message)); }, []);
   const items = useMemo(() => menu.filter((item) => item.canteen === canteen && item.vegetarian && item.available), [menu, canteen]);
+  const activeOrder = useMemo(() => orders.find((order) => order.status !== 'DELIVERED' && order.status !== 'CANCELLED') ?? null, [orders]);
   const count = Object.values(cart).reduce((sum, quantity) => sum + quantity, 0);
   const subtotal = items.reduce((sum, item) => sum + item.price * (cart[item.id] ?? 0), 0);
   const total = subtotal + (count ? 25 : 0);
-  async function placeOrder() {
-    if (!count) return;
+
+  async function submitCartOrder(): Promise<Order> {
+    const order = await api<Order>('/api/orders', session.token, {
+      method: 'POST',
+      body: JSON.stringify({
+        canteen,
+        destination,
+        items: Object.entries(cart).filter(([, quantity]) => quantity > 0).map(([item_id, quantity]) => ({ item_id: Number(item_id), quantity })),
+      }),
+    });
+    setCart({});
+    await onRefresh();
+    return order;
+  }
+
+  async function placeOrder(payNow: boolean) {
+    if (!count || activeOrder) return;
     setBusy(true); setError('');
     try {
-      const order = await api<Order>('/api/orders', session.token, { method: 'POST', body: JSON.stringify({ canteen, destination, items: Object.entries(cart).filter(([, quantity]) => quantity > 0).map(([item_id, quantity]) => ({ item_id: Number(item_id), quantity })) }) });
-      setCart({}); await onRefresh(); setTrackerId(order.id);
-    } catch (err) { setError(err instanceof Error ? err.message : 'Could not place order'); }
-    finally { setBusy(false); }
+      const order = await submitCartOrder();
+      if (!payNow) {
+        setTrackerId(order.id);
+        return;
+      }
+      const paymentSession = await createOrderPayment(order.id, session.token);
+      if (paymentSession.mode === 'sandbox') {
+        setPendingCheckout({ order, paymentSession });
+        return;
+      }
+      const verification = await openRazorpayCheckout(paymentSession, order.student);
+      await verifyOrderPayment(order.id, session.token, verification);
+      await onRefresh();
+      setTrackerId(order.id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not place order');
+    } finally {
+      setBusy(false);
+    }
   }
+
+  async function confirmSandboxPayment(payload: VerifyPaymentPayload) {
+    if (!pendingCheckout) return;
+    setBusy(true); setError('');
+    try {
+      await verifyOrderPayment(pendingCheckout.order.id, session.token, payload);
+      const paidOrderId = pendingCheckout.order.id;
+      setPendingCheckout(null);
+      await onRefresh();
+      setTrackerId(paidOrderId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Payment verification failed');
+    } finally {
+      setBusy(false);
+    }
+  }
+
   const trackerOrder = orders.find((order) => order.id === trackerId) ?? null;
   return <div className="mx-auto max-w-7xl px-4 py-6 sm:px-6 lg:px-8">
     <section className="overflow-hidden rounded-3xl bg-[#fff5ed] p-6 sm:p-9"><div className="max-w-2xl"><div className="text-[10px] font-extrabold uppercase tracking-[.18em] text-swiggy-orange">Amrita Ettimadai · Campus delivery</div><h1 className="mt-2 text-3xl font-extrabold tracking-tight sm:text-4xl">Good food, right at your hostel.</h1><p className="mt-2 text-sm leading-relaxed text-slate-600">Order vegetarian favourites from campus canteens and follow your rider across the 3D campus map.</p></div></section>
@@ -47,13 +98,48 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
         <section className="rounded-2xl border border-slate-100 bg-white p-5 shadow-card"><div className="flex items-center justify-between"><h2 className="text-sm font-extrabold">Your campus cart</h2><span className="rounded-full bg-orange-50 px-2.5 py-1 text-[10px] font-extrabold text-swiggy-orange">{count} items</span></div>
           <label className="mt-4 block text-[10px] font-extrabold uppercase tracking-wider text-slate-500">Drop-off point<select value={destination} onChange={(event) => setDestination(event.target.value)} className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-xs font-bold normal-case tracking-normal text-slate-800 outline-none focus:border-swiggy-orange">{destinations.map((place) => <option key={place}>{place}</option>)}</select></label>
           <div className="mt-4 space-y-2 border-t border-slate-100 pt-3 text-xs"><div className="flex justify-between text-slate-500"><span>Item total</span><span>₹{subtotal}</span></div><div className="flex justify-between text-slate-500"><span>Campus delivery</span><span>₹{count ? 25 : 0}</span></div><div className="flex justify-between border-t border-slate-100 pt-2 text-sm font-extrabold"><span>To pay</span><span>₹{total}</span></div></div>
-          <button disabled={!count || busy} onClick={placeOrder} className="mt-4 w-full rounded-xl bg-swiggy-orange py-3 text-xs font-extrabold text-white transition hover:bg-orange-600 disabled:cursor-not-allowed disabled:opacity-40">{busy ? 'Placing order…' : 'PLACE ORDER'}</button><p className="mt-2 text-center text-[9px] text-slate-400">Payment unlocks after the canteen confirms availability.</p>
+          {activeOrder ? (
+            <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-950">
+              <div className="font-extrabold">Active order #{activeOrder.id} in progress</div>
+              <p className="mt-1 text-[11px] text-amber-900">One person can place only one active order at a time.</p>
+              <button type="button" onClick={() => setTrackerId(activeOrder.id)} className="mt-2.5 w-full rounded-lg bg-amber-900 px-3 py-2 text-[11px] font-extrabold text-white hover:bg-amber-950">
+                {activeOrder.payment_status === 'UNPAID' && (activeOrder.status === 'PLACED' || activeOrder.status === 'AVAILABLE_PENDING_PAYMENT')
+                  ? `Pay ₹${activeOrder.total} / Manage #${activeOrder.id}`
+                  : `View Order #${activeOrder.id}`}
+              </button>
+            </div>
+          ) : (
+            <div className="mt-4 space-y-2">
+              <button disabled={!count || busy} onClick={() => void placeOrder(true)} className="w-full rounded-xl bg-swiggy-orange py-3 text-xs font-extrabold text-white transition hover:bg-orange-600 disabled:cursor-not-allowed disabled:opacity-40">
+                {busy ? 'Opening UPI checkout…' : count ? `PAY ₹${total} VIA UPI (GPAY / PHONEPE)` : 'PAY & PLACE ORDER'}
+              </button>
+              <button disabled={!count || busy} onClick={() => void placeOrder(false)} className="w-full rounded-xl border border-slate-200 bg-white py-2.5 text-[11px] font-bold text-slate-600 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40">
+                Place order first (pay later)
+              </button>
+              <p className="text-center text-[9px] text-slate-400">Supports Google Pay, PhonePe, Paytm, BHIM &amp; UPI QR</p>
+            </div>
+          )}
         </section>
         <section className="rounded-2xl border border-slate-100 bg-white p-5 shadow-card"><div className="flex items-center justify-between"><h2 className="text-sm font-extrabold">Recent orders</h2><button onClick={() => void onRefresh()} className="text-[10px] font-bold text-swiggy-orange">Refresh</button></div>
-          <div className="mt-3 space-y-2">{orders.map((order) => <button key={order.id} onClick={() => setTrackerId(order.id)} className="flex w-full items-center justify-between gap-3 rounded-xl bg-slate-50 p-3 text-left hover:bg-orange-50"><span><span className="block text-xs font-extrabold">#{order.id} · {order.canteen}</span><span className="mt-1 block text-[10px] text-slate-500">{order.destination}</span></span><span className={`rounded-full px-2 py-1 text-[9px] font-extrabold ${order.status === 'CANCELLED' ? 'bg-red-100 text-red-700' : order.status === 'DELIVERED' ? 'bg-emerald-100 text-emerald-700' : 'bg-orange-100 text-orange-700'}`}>{order.status.replaceAll('_', ' ')}</span></button>)}{!orders.length && <p className="py-3 text-xs text-slate-400">Your placed orders will appear here.</p>}</div>
+          <div className="mt-3 space-y-2">{orders.map((order) => <button key={order.id} onClick={() => setTrackerId(order.id)} className="flex w-full items-center justify-between gap-3 rounded-xl bg-slate-50 p-3 text-left hover:bg-orange-50"><span><span className="block text-xs font-extrabold">#{order.id} · {order.canteen}</span><span className="mt-1 block text-[10px] text-slate-500">{order.destination} · {order.payment_status === 'PAID' ? `Paid (${order.payment_app ?? 'UPI'})` : 'Unpaid'}</span></span><span className={`rounded-full px-2 py-1 text-[9px] font-extrabold ${order.status === 'CANCELLED' ? 'bg-red-100 text-red-700' : order.status === 'DELIVERED' ? 'bg-emerald-100 text-emerald-700' : 'bg-orange-100 text-orange-700'}`}>{order.status.replaceAll('_', ' ')}</span></button>)}{!orders.length && <p className="py-3 text-xs text-slate-400">Your placed orders will appear here.</p>}</div>
         </section>
       </aside>
     </div>
     {trackerOrder && <OrderTrackerModal token={session.token} order={trackerOrder} orders={orders} campus={campus} live={live} onClose={() => setTrackerId(null)} onRefresh={onRefresh} />}
+    {pendingCheckout && (
+      <UpiPaymentModal
+        order={pendingCheckout.order}
+        paymentSession={pendingCheckout.paymentSession}
+        busy={busy}
+        onConfirm={confirmSandboxPayment}
+        onClose={() => {
+          if (!busy) {
+            const orderId = pendingCheckout.order.id;
+            setPendingCheckout(null);
+            setTrackerId(orderId);
+          }
+        }}
+      />
+    )}
   </div>;
 }

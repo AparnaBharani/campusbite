@@ -31,6 +31,7 @@ class CancelReason(str, Enum):
     FOOD_OVER = "Food Over"
     BAD_WEATHER = "Bad Weather - Cannot Deliver"
     NO_RIDER = "Delivery Partner Unavailable"
+    STUDENT_CANCELLED = "Cancelled by student"
 
 
 class LoginRequest(BaseModel):
@@ -81,6 +82,42 @@ class VerifyOtpRequest(BaseModel):
     otp: str = Field(pattern=r"^\d{4}$")
 
 
+class VerifyPaymentRequest(BaseModel):
+    gateway_order_id: str = Field(min_length=4, max_length=120)
+    payment_id: str = Field(min_length=4, max_length=120)
+    signature: str = Field(min_length=16, max_length=256)
+    payment_app: str | None = Field(default=None, max_length=40)
+    upi_id: str | None = Field(default=None, max_length=100)
+
+    @field_validator("upi_id")
+    @classmethod
+    def validate_upi_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if "@" not in cleaned or " " in cleaned or len(cleaned) < 5:
+            raise ValueError("Enter a valid UPI ID (for example: name@okaxis)")
+        return cleaned
+
+
+class CreatePaymentResponse(BaseModel):
+    mode: Literal["razorpay", "sandbox"]
+    order_id: str
+    gateway_order_id: str
+    amount: int
+    amount_inr: int
+    currency: str = "INR"
+    key_id: str | None = None
+    merchant_name: str
+    description: str
+    upi_uri: str
+    merchant_vpa: str
+    sandbox_payment_id: str | None = None
+    sandbox_signature: str | None = None
+
+
 class OrderItem(BaseModel):
     item_id: int
     name: str
@@ -100,6 +137,13 @@ class Order(BaseModel):
     cancel_reason: str | None = None
     payment_status: Literal["UNPAID", "PAID"] = "UNPAID"
     paid_to: str | None = None
+    payment_gateway: str | None = None
+    payment_method: str | None = None
+    payment_app: str | None = None
+    payment_id: str | None = None
+    gateway_order_id: str | None = None
+    upi_id: str | None = None
+    payment_mode: Literal["razorpay", "sandbox"] | None = None
     otp: str | None = None
     rider_id: str | None = None
     rider_name: str | None = None

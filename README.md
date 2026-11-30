@@ -51,6 +51,12 @@ Use `npm run dev` instead of `npm start` for automatic server restarts during de
 
 The app loads the quantized MiniLM search model on startup. The first run needs internet access to download its public model files; later runs reuse the local cache. Docker Compose keeps that cache in the `model_cache_data` volume. Search remains local after download, and the rest of the app stays available while the model loads.
 
+## Vercel deployment (Campus Connect)
+
+The root `vercel.json` deploys the separate `frontend/` Vite application and `backend/` FastAPI application as Vercel Services in one project. The frontend is served at `/`; `/api/*` and `/ws/*` route to FastAPI. API calls use same-origin relative paths, so no service binding or `VITE_API_URL` is needed. The Vite service also rewrites client-side routes to `index.html`.
+
+This deployment is a demo, not durable production hosting: FastAPI keeps logins, orders, and rider simulation state in process memory, so those values are not shared across function instances or guaranteed to survive cold starts. FastAPI WebSockets are supported by Vercel Functions in beta and have function-duration/reconnect limits. The campus map cache uses temporary storage on Vercel and may need to be rebuilt after an instance restarts. No database is connected by this FastAPI app, so there is no `DATABASE_URL` to configure; the database-backed root Express application in Docker Compose is a separate application and is not included in this Vercel deployment. The visible quick-fill test accounts are public demo credentials; do not use this deployment for real users or sensitive data.
+
 ## Provisioning partner and operations accounts
 
 Roles cannot be chosen by the user. Add approved addresses to the `ROLE_EMAILS` JSON value in `.env`, then restart the app:

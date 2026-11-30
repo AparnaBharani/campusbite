@@ -1,0 +1,13 @@
+.env
+.env.*
+.git/
+.vercel/
+node_modules/
+**/node_modules/
+coverage/
+npm-debug.log*
+.cache/
+frontend/dist/
+backend/cache/
+backend/__pycache__/
+backend/.venv/
