@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
-import { api, createOrderPayment, getMenu, verifyOrderPayment } from '../api';
+import { api, createOrderPayment, getMenu, getPaymentConfig, verifyOrderPayment } from '../api';
 import { openRazorpayCheckout } from '../razorpay';
-import type { CampusGeoJSON, LiveSnapshot, MenuItem, Order, PaymentOrderSession, Session, VerifyPaymentPayload } from '../types';
+import type { CampusGeoJSON, LiveSnapshot, MenuItem, Order, PaymentConfigInfo, PaymentOrderSession, Session, VerifyPaymentPayload } from '../types';
 import OrderTrackerModal from './OrderTrackerModal';
 import UpiPaymentModal from './UpiPaymentModal';
 
@@ -14,7 +14,9 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
   const [destination, setDestination] = useState(destinations[0]); const [cart, setCart] = useState<Record<number, number>>({});
   const [trackerId, setTrackerId] = useState<string | null>(null); const [error, setError] = useState(''); const [busy, setBusy] = useState(false);
   const [pendingCheckout, setPendingCheckout] = useState<{ order: Order; paymentSession: PaymentOrderSession } | null>(null);
+  const [paymentConfig, setPaymentConfig] = useState<PaymentConfigInfo | null>(null);
   useEffect(() => { getMenu().then(setMenu).catch((err) => setError(err.message)); }, []);
+  useEffect(() => { getPaymentConfig(session.token).then(setPaymentConfig).catch(() => {}); }, [session.token]);
   const items = useMemo(() => menu.filter((item) => item.canteen === canteen && item.vegetarian && item.available), [menu, canteen]);
   const activeOrder = useMemo(() => orders.find((order) => order.status !== 'DELIVERED' && order.status !== 'CANCELLED') ?? null, [orders]);
   const count = Object.values(cart).reduce((sum, quantity) => sum + quantity, 0);
@@ -38,8 +40,10 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
   async function placeOrder(payNow: boolean) {
     if (!count || activeOrder) return;
     setBusy(true); setError('');
+    let createdOrderId: string | null = null;
     try {
       const order = await submitCartOrder();
+      createdOrderId = order.id;
       if (!payNow) {
         setTrackerId(order.id);
         return;
@@ -54,6 +58,9 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
       await onRefresh();
       setTrackerId(order.id);
     } catch (err) {
+      if (createdOrderId) {
+        setTrackerId(createdOrderId);
+      }
       setError(err instanceof Error ? err.message : 'Could not place order');
     } finally {
       setBusy(false);
@@ -116,7 +123,12 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
               <button disabled={!count || busy} onClick={() => void placeOrder(false)} className="w-full rounded-xl border border-slate-200 bg-white py-2.5 text-[11px] font-bold text-slate-600 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40">
                 Place order first (pay later)
               </button>
-              <p className="text-center text-[9px] text-slate-400">Supports Google Pay, PhonePe, Paytm, BHIM &amp; UPI QR</p>
+              <p className="text-center text-[9px] text-slate-400">
+                Supports Google Pay, PhonePe, Paytm, BHIM &amp; UPI QR ·{' '}
+                {paymentConfig?.mode === 'razorpay'
+                  ? <span className="font-bold text-emerald-700">Razorpay {paymentConfig.key_mode === 'live' ? 'Live' : 'Test'} Connected</span>
+                  : <span className="font-bold text-amber-700">Sandbox Mode</span>}
+              </p>
             </div>
           )}
         </section>

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { CampusGeoJSON, LiveSnapshot, MenuItem, Order, PaymentOrderSession, Session, VerifyPaymentPayload } from './types';
+import type { CampusGeoJSON, LiveSnapshot, MenuItem, Order, PaymentConfigInfo, PaymentOrderSession, Session, VerifyPaymentPayload } from './types';
 
 const API_BASE = (import.meta.env.VITE_API_URL as string | undefined)?.replace(/\/$/, '') ?? '';
 
@@ -52,6 +52,7 @@ export function useLive(token: string | null) {
 export const getMenu = () => api<MenuItem[]>('/api/menu');
 export const getOrders = (token: string) => api<Order[]>('/api/orders', token);
 export const getCampusMap = (token: string) => api<CampusGeoJSON>('/api/campus/map', token);
+export const getPaymentConfig = (token: string) => api<PaymentConfigInfo>('/api/payments/config', token);
 export const createOrderPayment = (orderId: string, token: string) =>
   api<PaymentOrderSession>(`/api/orders/${orderId}/payment/create`, token, { method: 'POST' });
 export const verifyOrderPayment = (orderId: string, token: string, payload: VerifyPaymentPayload) =>

@@ -34,6 +34,7 @@ from payments import (
     create_gateway_order,
     fetch_razorpay_payment,
     get_payment_config,
+    infer_upi_app,
     verify_razorpay_signature,
     verify_webhook_signature,
 )
@@ -358,6 +359,7 @@ async def payment_config(_: Account = Depends(current_account)) -> dict[str, Any
     config = get_payment_config()
     return {
         "mode": config.mode,
+        "key_mode": config.key_mode,
         "key_id_configured": bool(config.key_id),
         "merchant_name": config.merchant_name,
         "merchant_vpa": config.merchant_vpa,
@@ -413,12 +415,21 @@ async def verify_order_payment(
         if rzp_payment:
             if rzp_payment.get("order_id") and rzp_payment.get("order_id") != body.gateway_order_id:
                 raise HTTPException(400, "Razorpay payment belongs to a different order")
+            if rzp_payment.get("amount") is not None and int(rzp_payment["amount"]) != int(order["total"]) * 100:
+                raise HTTPException(400, "Razorpay payment amount does not match order total")
+            if rzp_payment.get("currency") and rzp_payment.get("currency") != "INR":
+                raise HTTPException(400, "Razorpay payment currency must be INR")
             if rzp_payment.get("status") not in ("captured", "authorized"):
                 raise HTTPException(402, f"Payment is not completed (status: {rzp_payment.get('status')})")
             payment_method = str(rzp_payment.get("method") or "upi")
-            upi_id = rzp_payment.get("vpa") or upi_id
+            upi_section = rzp_payment.get("upi") if isinstance(rzp_payment.get("upi"), dict) else {}
+            upi_id = rzp_payment.get("vpa") or upi_section.get("vpa") or upi_id
             if not body.payment_app:
-                payment_app = str(rzp_payment.get("wallet") or rzp_payment.get("bank") or payment_method.upper())
+                payment_app = str(
+                    rzp_payment.get("wallet")
+                    or rzp_payment.get("bank")
+                    or (infer_upi_app(upi_id) if payment_method == "upi" else payment_method.upper())
+                )
 
     await _finalize_paid_order(
         order,

@@ -20,33 +20,65 @@ from fastapi import HTTPException
 log = logging.getLogger("campusbite.payments")
 
 _SANDBOX_FALLBACK_SECRET = secrets.token_hex(32)
-_ENV_LOADED = False
+_ENV_MTIMES: dict[Path, float] = {}
+_ENV_VALUES: dict[str, str] = {}
 
 
-def load_local_env() -> None:
-    """Load key=value pairs from backend/.env or root .env without overriding existing env vars."""
-    global _ENV_LOADED
-    if _ENV_LOADED:
-        return
-    _ENV_LOADED = True
+def load_local_env() -> dict[str, str]:
+    """Read key=value pairs from backend/.env or root .env, refreshing when modified."""
     backend_dir = Path(__file__).resolve().parent
-    for env_path in (backend_dir / ".env", backend_dir.parent / ".env"):
+    merged: dict[str, str] = {}
+    for env_path in (backend_dir.parent / ".env", backend_dir / ".env"):
         if not env_path.is_file():
             continue
-        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, _, value = line.partition("=")
-            key = key.strip()
-            value = value.strip().strip('"').strip("'")
-            if key and key not in os.environ:
-                os.environ[key] = value
+        mtime = env_path.stat().st_mtime
+        if _ENV_MTIMES.get(env_path) != mtime:
+            _ENV_MTIMES[env_path] = mtime
+            parsed: dict[str, str] = {}
+            for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, _, value = line.partition("=")
+                key = key.strip()
+                value = value.strip().strip('"').strip("'")
+                if key:
+                    parsed[key] = value
+            for key, value in parsed.items():
+                if value:
+                    _ENV_VALUES[key] = value
+                else:
+                    _ENV_VALUES.pop(key, None)
+        merged.update({k: v for k, v in _ENV_VALUES.items() if v})
+    return merged
+
+
+def _env_get(name: str, local_env: dict[str, str]) -> str:
+    direct = os.environ.get(name, "").strip()
+    if direct:
+        return direct
+    return local_env.get(name, "").strip()
+
+
+def infer_upi_app(vpa: str | None) -> str:
+    if not vpa or "@" not in vpa:
+        return "Razorpay UPI"
+    handle = vpa.rsplit("@", 1)[1].lower()
+    if handle in ("okicici", "okaxis", "okhdfcbank", "oksbi"):
+        return "Google Pay"
+    if handle in ("ybl", "ibl", "axl"):
+        return "PhonePe"
+    if handle.startswith("pt") or handle == "paytm":
+        return "Paytm"
+    if handle == "upi":
+        return "BHIM UPI"
+    return "Razorpay UPI"
 
 
 @dataclass(frozen=True)
 class PaymentConfig:
     mode: str  # "razorpay" | "sandbox"
+    key_mode: str  # "test" | "live" | "sandbox"
     key_id: str | None
     key_secret: str
     webhook_secret: str | None
@@ -55,16 +87,18 @@ class PaymentConfig:
 
 
 def get_payment_config() -> PaymentConfig:
-    load_local_env()
-    key_id = os.environ.get("RAZORPAY_KEY_ID", "").strip() or None
-    key_secret = os.environ.get("RAZORPAY_KEY_SECRET", "").strip()
-    webhook_secret = os.environ.get("RAZORPAY_WEBHOOK_SECRET", "").strip() or None
-    merchant_name = os.environ.get("MERCHANT_NAME", "").strip() or "Campus Connect · Amrita"
-    merchant_vpa = os.environ.get("MERCHANT_UPI_VPA", "").strip() or "campusbite@okicici"
+    local_env = load_local_env()
+    key_id = _env_get("RAZORPAY_KEY_ID", local_env) or None
+    key_secret = _env_get("RAZORPAY_KEY_SECRET", local_env)
+    webhook_secret = _env_get("RAZORPAY_WEBHOOK_SECRET", local_env) or None
+    merchant_name = _env_get("MERCHANT_NAME", local_env) or "Campus Connect · Amrita"
+    merchant_vpa = _env_get("MERCHANT_UPI_VPA", local_env) or "campusbite@okicici"
 
     if key_id and key_secret:
+        key_mode = "live" if key_id.startswith("rzp_live_") else "test"
         return PaymentConfig(
             mode="razorpay",
+            key_mode=key_mode,
             key_id=key_id,
             key_secret=key_secret,
             webhook_secret=webhook_secret,
@@ -72,9 +106,10 @@ def get_payment_config() -> PaymentConfig:
             merchant_vpa=merchant_vpa,
         )
 
-    sandbox_secret = os.environ.get("SANDBOX_PAYMENT_SECRET", "").strip() or _SANDBOX_FALLBACK_SECRET
+    sandbox_secret = _env_get("SANDBOX_PAYMENT_SECRET", local_env) or _SANDBOX_FALLBACK_SECRET
     return PaymentConfig(
         mode="sandbox",
+        key_mode="sandbox",
         key_id=None,
         key_secret=sandbox_secret,
         webhook_secret=webhook_secret,

@@ -56,7 +56,22 @@ class PaymentFlowTests(unittest.IsolatedAsyncioTestCase):
         ):
             cfg = payments.get_payment_config()
             self.assertEqual(cfg.mode, "razorpay")
+            self.assertEqual(cfg.key_mode, "test")
             self.assertEqual(cfg.key_id, "rzp_test_123")
+
+        with patch.dict(
+            os.environ,
+            {"RAZORPAY_KEY_ID": "rzp_live_999", "RAZORPAY_KEY_SECRET": "secret_live"},
+            clear=False,
+        ):
+            cfg = payments.get_payment_config()
+            self.assertEqual(cfg.mode, "razorpay")
+            self.assertEqual(cfg.key_mode, "live")
+
+        self.assertEqual(payments.infer_upi_app("alice@okicici"), "Google Pay")
+        self.assertEqual(payments.infer_upi_app("bob@ybl"), "PhonePe")
+        self.assertEqual(payments.infer_upi_app("carol@paytm"), "Paytm")
+        self.assertEqual(payments.infer_upi_app("dave@upi"), "BHIM UPI")
 
     def test_upi_uri_format(self) -> None:
         uri = payments.build_upi_uri("campusbite@okicici", "Campus Connect", 95, "ORD123", "Main Canteen")

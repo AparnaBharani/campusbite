@@ -31,6 +31,14 @@ export interface PaymentOrderSession {
   sandbox_payment_id: string | null;
   sandbox_signature: string | null;
 }
+export interface PaymentConfigInfo {
+  mode: 'razorpay' | 'sandbox';
+  key_mode: 'test' | 'live' | 'sandbox';
+  key_id_configured: boolean;
+  merchant_name: string;
+  merchant_vpa: string;
+  supported_apps: string[];
+}
 export interface VerifyPaymentPayload {
   gateway_order_id: string;
   payment_id: string;
