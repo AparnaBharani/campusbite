@@ -47,6 +47,18 @@ export interface SubmitUtrPayload {
   payment_app: string;
   upi_id?: string;
 }
+export interface AdminStats {
+  backend: string;
+  connected: boolean;
+  error: string | null;
+  total_users: number;
+  students: number;
+  riders: number;
+  total_orders: number;
+  active_orders: number;
+  paid_orders: number;
+  capacity_target: string;
+}
 export interface VerifyPaymentPayload {
   gateway_order_id: string;
   payment_id: string;

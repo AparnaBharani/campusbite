@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { CampusGeoJSON, LiveSnapshot, MenuItem, Order, PaymentConfigInfo, PaymentOrderSession, Session, SubmitUtrPayload, VerifyPaymentPayload } from './types';
+import type { AdminStats, CampusGeoJSON, LiveSnapshot, MenuItem, Order, PaymentConfigInfo, PaymentOrderSession, Session, SubmitUtrPayload, VerifyPaymentPayload } from './types';
 
 const API_BASE = (import.meta.env.VITE_API_URL as string | undefined)?.replace(/\/$/, '') ?? '';
 
@@ -16,11 +16,24 @@ export async function api<T>(path: string, token?: string, init: RequestInit = {
   return response.json() as Promise<T>;
 }
 
-export async function login(credential: string): Promise<Session> {
+export async function login(credential: string, password?: string): Promise<Session> {
   const result = await api<Omit<Session, 'token'> & { token: string }>('/api/auth/login', undefined, {
-    method: 'POST', body: JSON.stringify({ credential }),
+    method: 'POST',
+    body: JSON.stringify({ credential, ...(password ? { password } : {}) }),
   });
   return result;
+}
+
+export async function registerStudent(payload: {
+  credential: string;
+  name: string;
+  email: string;
+  password: string;
+}): Promise<Session> {
+  return api<Session>('/api/auth/register', undefined, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
 }
 
 export function useLive(token: string | null) {
@@ -52,6 +65,7 @@ export function useLive(token: string | null) {
 export const getMenu = () => api<MenuItem[]>('/api/menu');
 export const getOrders = (token: string) => api<Order[]>('/api/orders', token);
 export const getCampusMap = (token: string) => api<CampusGeoJSON>('/api/campus/map', token);
+export const getAdminStats = (token: string) => api<AdminStats>('/api/admin/stats', token);
 export const getPaymentConfig = (token: string) => api<PaymentConfigInfo>('/api/payments/config', token);
 export const createOrderPayment = (orderId: string, token: string) =>
   api<PaymentOrderSession>(`/api/orders/${orderId}/payment/create`, token, { method: 'POST' });

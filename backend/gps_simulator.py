@@ -12,6 +12,14 @@ RIDER_SEEDS = [
     ("RIDER-02", "Arjun", 76.8994, 10.9038),
     ("RIDER-03", "Karthik", 76.9021, 10.9021),
     ("RIDER-04", "Deepak", 76.9012, 10.9043),
+    ("RIDER-05", "Vikram", 76.9001, 10.9032),
+    ("RIDER-06", "Suresh", 76.9018, 10.9024),
+    ("RIDER-07", "Pranav", 76.8988, 10.9029),
+    ("RIDER-08", "Nithin", 76.9031, 10.9016),
+    ("RIDER-09", "Manoj", 76.9009, 10.9041),
+    ("RIDER-10", "Sanjay", 76.8996, 10.9017),
+    ("RIDER-11", "Harish", 76.9025, 10.9035),
+    ("RIDER-12", "Kiran", 76.9014, 10.9019),
 ]
 SIMULATION_SPEED_MULTIPLIER = 1.5
 
@@ -67,12 +75,13 @@ class GpsSimulator:
         return sum(_segment_length(a, b) for a, b in zip(points, points[1:]))
 
     def request_rider(self, order: dict[str, Any]) -> str:
-        # Ravi is the authenticated primary rider. Other three riders continue
-        # patrolling; a request waits rather than being assigned to an account
-        # that cannot accept it in this demo.
-        rider = self.riders["RIDER-01"]
-        if rider["order_id"]:
-            raise ValueError("Ravi is already handling a delivery")
+        # Prefer RIDER-01 (Ravi) when available, then spill over across the 12-rider fleet.
+        rider = next(
+            (candidate for candidate in self.riders.values() if not candidate["order_id"]),
+            None,
+        )
+        if not rider:
+            raise ValueError("All campus riders are currently busy on deliveries; please retry shortly")
         rider["status"] = "RIDER_REQUESTED"
         rider["order_id"] = order["id"]
         rider["purpose"] = "ORDER"
@@ -81,6 +90,31 @@ class GpsSimulator:
         rider["route_index"] = 0
         rider["progress_m"] = 0.0
         return rider["id"]
+
+    def sync_active_orders(self, active_orders: dict[str, dict[str, Any]]) -> None:
+        """Rebind riders on startup from persisted active PostgreSQL orders."""
+        for order in active_orders.values():
+            rider_id = order.get("rider_id")
+            if not rider_id or rider_id not in self.riders:
+                continue
+            rider = self.riders[rider_id]
+            rider["order_id"] = order["id"]
+            rider["purpose"] = "ORDER"
+            rider["order"] = order
+            if order["status"] == "OUT_FOR_DELIVERY":
+                rider["status"] = "OUT_FOR_DELIVERY"
+                rider["route"] = self.path(order["canteen"], order["destination"])
+            elif order["status"] == "ARRIVED_AT_HOSTEL":
+                rider["status"] = "ARRIVED_AT_HOSTEL"
+                rider["route"] = self.path(order["canteen"], order["destination"])
+                rider["route_index"] = max(0, len(rider["route"]) - 1)
+                if rider["route"]:
+                    rider["position"] = rider["route"][-1]
+            elif order.get("rider_accepted"):
+                self.accept_request(rider_id, order)
+            else:
+                rider["status"] = "RIDER_REQUESTED"
+                rider["route"] = self.path(order["canteen"], order["destination"])
 
     def accept_request(self, rider_id: str, order: dict[str, Any]) -> None:
         rider = self.riders[rider_id]

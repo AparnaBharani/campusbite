@@ -35,7 +35,23 @@ class CancelReason(str, Enum):
 
 
 class LoginRequest(BaseModel):
-    credential: str = Field(min_length=1, max_length=80)
+    credential: str = Field(min_length=1, max_length=120)
+    password: str | None = Field(default=None, max_length=128)
+
+
+class RegisterRequest(BaseModel):
+    credential: str = Field(min_length=3, max_length=40, pattern=r"^[A-Za-z0-9._-]+$")
+    name: str = Field(min_length=2, max_length=80)
+    email: str = Field(min_length=6, max_length=120)
+    password: str = Field(min_length=6, max_length=128)
+
+    @field_validator("email")
+    @classmethod
+    def valid_campus_email(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if "@" not in cleaned or "." not in cleaned.split("@", 1)[1]:
+            raise ValueError("Enter a valid campus email address")
+        return cleaned
 
 
 class LoginResponse(BaseModel):

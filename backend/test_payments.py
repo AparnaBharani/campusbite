@@ -12,7 +12,7 @@ if str(BACKEND_DIR) not in sys.path:
 
 import main  # noqa: E402
 import payments  # noqa: E402
-from auth import ACCOUNTS  # noqa: E402
+from auth import ACCOUNTS, login, register_student, resolve_session  # noqa: E402
 from models import (  # noqa: E402
     AcceptOrderRequest,
     CancelOrderRequest,
@@ -336,6 +336,26 @@ class PaymentFlowTests(unittest.IsolatedAsyncioTestCase):
                     account=student,
                 )
             self.assertEqual(replay_exc.exception.status_code, 409)
+
+    async def test_student_registration_and_password_auth(self) -> None:
+        token, acc = await register_student(
+            "CB.SC.U4CSE25999",
+            "Test Student",
+            "cb.sc.u4cse25999@cb.students.amrita.edu",
+            "secret123",
+        )
+        self.assertEqual(acc.role.value, "STUDENT")
+        resolved = await resolve_session(token)
+        self.assertIsNotNone(resolved)
+        self.assertEqual(resolved.credential, "CB.SC.U4CSE25999")
+
+        with self.assertRaises(main.HTTPException) as bad_pw:
+            await login("CB.SC.U4CSE25999", "wrongpass")
+        self.assertEqual(bad_pw.exception.status_code, 401)
+
+        tok2, acc2 = await login("cb.sc.u4cse25999@cb.students.amrita.edu", "secret123")
+        self.assertEqual(acc2.credential, "CB.SC.U4CSE25999")
+        self.assertTrue(tok2)
 
 
 if __name__ == "__main__":

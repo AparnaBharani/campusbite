@@ -15,8 +15,9 @@ from uuid import uuid4
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
-from auth import Account, SESSIONS, current_account, login, require_role
+from auth import Account, _MEM_USERS, current_account, login, register_student, require_role, resolve_session
 from campus_map import CANTEENS, DESTINATIONS, CampusMap
+from db import DEFAULT_MENU, close_db, db_status, init_db, is_db_enabled, run_db
 from gps_simulator import GpsSimulator
 from models import (
     AcceptOrderRequest,
@@ -28,6 +29,7 @@ from models import (
     LoginRequest,
     LoginResponse,
     OrderStatus,
+    RegisterRequest,
     Role,
     SubmitUtrRequest,
     VerifyOtpRequest,
@@ -42,25 +44,24 @@ from payments import (
     verify_razorpay_signature,
     verify_webhook_signature,
 )
+from store import (
+    db_fetch_order,
+    db_fetch_visible_orders,
+    db_get_stats,
+    db_insert_order,
+    db_load_active_orders,
+    db_load_menu,
+    db_update_order,
+    db_utr_exists,
+)
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("campusbite")
 campus = CampusMap()
 simulator: GpsSimulator | None = None
 orders: dict[str, dict[str, Any]] = {}
-connections: set[WebSocket] = set()
-menu = [
-    {"id": 3, "name": "Paneer Roll", "canteen": "MBA Canteen", "price": 70, "category": "Rolls", "vegetarian": True, "rating": 4.6, "available": True},
-    {"id": 4, "name": "Veg Sandwich", "canteen": "Main Canteen", "price": 45, "category": "Snacks", "vegetarian": True, "rating": 4.4, "available": True},
-    {"id": 5, "name": "Masala Dosa", "canteen": "IT Canteen", "price": 45, "category": "Meals", "vegetarian": True, "rating": 4.5, "available": True},
-    {"id": 6, "name": "Masala Dosa", "canteen": "MBA Canteen", "price": 40, "category": "Meals", "vegetarian": True, "rating": 4.7, "available": True},
-    {"id": 7, "name": "Fried Rice", "canteen": "Main Canteen", "price": 85, "category": "Meals", "vegetarian": True, "rating": 4.3, "available": True},
-    {"id": 8, "name": "Veg Fried Rice", "canteen": "IT Canteen", "price": 90, "category": "Meals", "vegetarian": True, "rating": 4.5, "available": True},
-    {"id": 9, "name": "Samosa", "canteen": "MBA Canteen", "price": 20, "category": "Snacks", "vegetarian": True, "rating": 4.8, "available": True},
-    {"id": 10, "name": "Lime Juice", "canteen": "Main Canteen", "price": 30, "category": "Drinks", "vegetarian": True, "rating": 4.6, "available": True},
-    {"id": 11, "name": "Paneer Roll", "canteen": "Main Canteen", "price": 75, "category": "Rolls", "vegetarian": True, "rating": 4.4, "available": True},
-    {"id": 12, "name": "Tea", "canteen": "IT Canteen", "price": 15, "category": "Drinks", "vegetarian": True, "rating": 4.7, "available": True},
-]
+connections: dict[WebSocket, Account] = {}
+menu: list[dict[str, Any]] = [dict(item) for item in DEFAULT_MENU]
 
 
 def now_iso() -> str:
@@ -83,8 +84,14 @@ def order_view(order: dict[str, Any], account: Account | None = None) -> dict[st
     return view
 
 
-def refresh_order_metrics() -> None:
+async def persist_order(order: dict[str, Any], *, event: dict[str, Any] | None = None) -> None:
+    if is_db_enabled():
+        await run_db(db_update_order, order, event=event)
+
+
+def refresh_order_metrics() -> list[dict[str, Any]]:
     now = time.time()
+    changed: list[dict[str, Any]] = []
     for order in orders.values():
         status = order["status"]
         if status == OrderStatus.PREPARING_AWAITING_RIDER.value:
@@ -92,7 +99,10 @@ def refresh_order_metrics() -> None:
             order["prep_remaining_sec"] = max(0, math.ceil(order["prep_duration_sec"] - (now - deadline))) if deadline else order["prep_duration_sec"]
             if simulator and order.get("rider_id"):
                 rider = simulator.riders.get(order["rider_id"])
-                order["rider_status"] = rider["status"] if rider else "RIDER_REQUESTED"
+                new_rider_status = rider["status"] if rider else "RIDER_REQUESTED"
+                if order.get("rider_status") != new_rider_status:
+                    order["rider_status"] = new_rider_status
+                    changed.append(order)
                 order["pickup_remaining_meters"] = int(round(simulator.remaining_meters(order["rider_id"]))) if rider and rider["status"] == "HEADING_TO_CANTEEN" else 0
             order["remaining_meters"] = int(order.get("road_distance_m", 0))
             distance = float(order.get("road_distance_m", 0))
@@ -109,6 +119,7 @@ def refresh_order_metrics() -> None:
                 order["pickup_remaining_meters"] = 0
                 if rider and rider["status"] == "ARRIVED_AT_HOSTEL":
                     order.update(status=OrderStatus.ARRIVED_AT_HOSTEL.value, updated_at=now_iso())
+                    changed.append(order)
             remaining = float(order.get("remaining_meters", 0))
             eta_speed = max(0.1, float(order.get("road_distance_m", 0)) / 300.0)
             order["travel_eta_sec"] = math.ceil(remaining / eta_speed) if remaining else 0
@@ -123,6 +134,7 @@ def refresh_order_metrics() -> None:
             order["remaining_meters"] = 0
             order["pickup_remaining_meters"] = 0
         order["total_eta_min"] = math.ceil((order["prep_remaining_sec"] + order["travel_eta_sec"]) / 60)
+    return changed
 
 
 def visible_orders(account: Account) -> list[dict[str, Any]]:
@@ -136,12 +148,13 @@ def visible_orders(account: Account) -> list[dict[str, Any]]:
     return [order_view(item, account) for item in sorted(values, key=lambda item: item["created_at"], reverse=True)]
 
 
-def auto_progress_demo_orders() -> None:
+def auto_progress_demo_orders() -> list[dict[str, Any]]:
     if not isinstance(simulator, GpsSimulator):
-        return
+        return []
     if os.environ.get("AUTO_DISPATCH_DEMO", "true").strip().lower() == "false":
-        return
+        return []
     now = time.time()
+    changed: list[dict[str, Any]] = []
     for order in list(orders.values()):
         if order["status"] != OrderStatus.PREPARING_AWAITING_RIDER.value:
             continue
@@ -155,6 +168,7 @@ def auto_progress_demo_orders() -> None:
         if not order.get("rider_accepted") and (now - requested_at) >= 2.5:
             simulator.accept_request(rider_id, order)
             order.update(rider_accepted=True, rider_status="HEADING_TO_CANTEEN", updated_at=now_iso())
+            changed.append(order)
             continue
         deadline = order.get("prep_started_at")
         prep_remaining = max(0, math.ceil(order["prep_duration_sec"] - (now - deadline))) if deadline else order["prep_duration_sec"]
@@ -166,21 +180,24 @@ def auto_progress_demo_orders() -> None:
                 rider_status="OUT_FOR_DELIVERY",
                 updated_at=now_iso(),
             )
+            changed.append(order)
+    return changed
 
 
 async def broadcast() -> None:
-    auto_progress_demo_orders()
-    refresh_order_metrics()
+    changed = auto_progress_demo_orders()
+    changed.extend(refresh_order_metrics())
+    if changed and is_db_enabled():
+        seen: set[str] = set()
+        for item in changed:
+            if item["id"] not in seen:
+                seen.add(item["id"])
+                await persist_order(item)
     if not connections:
         return
     stale = []
     base = simulator.snapshot() if simulator else {"type": "live", "riders": [], "routes": []}
-    for socket in tuple(connections):
-        token = socket.query_params.get("token", "")
-        account = SESSIONS.get(token)
-        if not account:
-            stale.append(socket)
-            continue
+    for socket, account in tuple(connections.items()):
         payload = dict(base)
         payload["orders"] = visible_orders(account)
         try:
@@ -188,26 +205,39 @@ async def broadcast() -> None:
         except Exception:
             stale.append(socket)
     for socket in stale:
-        connections.discard(socket)
+        connections.pop(socket, None)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global simulator
+    global simulator, menu
+    await asyncio.to_thread(init_db)
+    if is_db_enabled():
+        menu = await run_db(db_load_menu)
+        active = await run_db(db_load_active_orders)
+        orders.clear()
+        orders.update(active)
     await asyncio.to_thread(campus.load)
     simulator = GpsSimulator(campus, broadcast)
+    if orders:
+        simulator.sync_active_orders(orders)
     simulator.start()
     yield
     if simulator:
         await simulator.stop()
+    await asyncio.to_thread(close_db)
 
 
 app = FastAPI(title="Campus Connect API", version="1.0.0", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 
 
-def allowed_order(order_id: str, account: Account, roles: tuple[Role, ...], canteen_action: bool = False) -> dict[str, Any]:
+async def allowed_order(order_id: str, account: Account, roles: tuple[Role, ...], canteen_action: bool = False) -> dict[str, Any]:
     order = orders.get(order_id)
+    if not order and is_db_enabled():
+        order = await run_db(db_fetch_order, order_id)
+        if order:
+            orders[order_id] = order
     if not order:
         raise HTTPException(404, "Order not found")
     if account.role not in roles:
@@ -222,14 +252,33 @@ def allowed_order(order_id: str, account: Account, roles: tuple[Role, ...], cant
 
 
 @app.get("/api/health")
-async def health() -> dict[str, str]:
-    return {"status": "ok", "map": "ready" if campus.graph.number_of_nodes() else "loading"}
+async def health() -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "map": "ready" if campus.graph.number_of_nodes() else "loading",
+        "database": db_status(),
+    }
 
 
 @app.post("/api/auth/login", response_model=LoginResponse)
 async def auth_login(body: LoginRequest) -> LoginResponse:
-    token, account = login(body.credential)
+    token, account = await login(body.credential, body.password)
     return LoginResponse(token=token, role=account.role, name=account.name, credential=account.credential, canteens=list(account.canteens), rider_id=account.rider_id)
+
+
+@app.post("/api/auth/register", response_model=LoginResponse)
+async def auth_register(body: RegisterRequest) -> LoginResponse:
+    token, account = await register_student(body.credential, body.name, body.email, body.password)
+    return LoginResponse(token=token, role=account.role, name=account.name, credential=account.credential, canteens=list(account.canteens), rider_id=account.rider_id)
+
+
+@app.get("/api/admin/stats")
+async def admin_stats(_: Account = Depends(require_role(Role.ADMIN))) -> dict[str, Any]:
+    terminal = (OrderStatus.DELIVERED.value, OrderStatus.CANCELLED.value)
+    mem_active = sum(1 for item in orders.values() if item["status"] not in terminal)
+    if is_db_enabled():
+        return await run_db(db_get_stats, len(_MEM_USERS), len(orders), mem_active)
+    return db_get_stats(len(_MEM_USERS), len(orders), mem_active)
 
 
 @app.get("/api/auth/me")
@@ -249,7 +298,19 @@ async def get_map(_: Account = Depends(current_account)) -> dict[str, Any]:
 
 @app.get("/api/orders")
 async def get_orders(account: Account = Depends(current_account)) -> list[dict[str, Any]]:
-    return visible_orders(account)
+    if not is_db_enabled():
+        return visible_orders(account)
+    db_rows = await run_db(db_fetch_visible_orders, account)
+    merged: list[dict[str, Any]] = []
+    for row in db_rows:
+        live_row = orders.get(row["id"])
+        if live_row:
+            merged.append(order_view(live_row, account))
+        else:
+            if account.role != Role.STUDENT or account.credential != row["student"]:
+                row.pop("otp", None)
+            merged.append(row)
+    return merged
 
 
 @app.post("/api/orders")
@@ -290,13 +351,19 @@ async def create_order(body: CreateOrderRequest, account: Account = Depends(requ
              "travel_eta_sec": 0, "total_eta_min": 0, "remaining_meters": 0, "pickup_remaining_meters": 0, "road_distance_m": 0,
              "created_at": timestamp, "updated_at": timestamp}
     orders[order["id"]] = order
+    try:
+        if is_db_enabled():
+            await run_db(db_insert_order, order)
+    except Exception:
+        orders.pop(order["id"], None)
+        raise
     await broadcast()
     return order_view(order, account)
 
 
 @app.post("/api/orders/{order_id}/cancel")
 async def cancel_order(order_id: str, body: CancelOrderRequest, account: Account = Depends(require_role(Role.CANTEEN, Role.ADMIN, Role.STUDENT))) -> dict[str, Any]:
-    order = allowed_order(order_id, account, (Role.CANTEEN, Role.ADMIN, Role.STUDENT), canteen_action=True)
+    order = await allowed_order(order_id, account, (Role.CANTEEN, Role.ADMIN, Role.STUDENT), canteen_action=True)
     if account.role == Role.STUDENT:
         if order["status"] not in (OrderStatus.PLACED.value, OrderStatus.AVAILABLE_PENDING_PAYMENT.value):
             raise HTTPException(409, "You can only cancel an order before preparation starts")
@@ -310,6 +377,7 @@ async def cancel_order(order_id: str, body: CancelOrderRequest, account: Account
     order.update(status=OrderStatus.CANCELLED.value, cancel_reason=reason, updated_at=now_iso())
     if simulator and order.get("rider_id"):
         simulator.release(order["rider_id"])
+    await persist_order(order)
     await broadcast()
     return order_view(order, account)
 
@@ -351,7 +419,7 @@ def _dispatch_paid_order(order: dict[str, Any], *, fast_demo: bool = False) -> N
 
 @app.post("/api/orders/{order_id}/accept")
 async def accept_order(order_id: str, body: AcceptOrderRequest = AcceptOrderRequest(), account: Account = Depends(require_role(Role.CANTEEN, Role.ADMIN))) -> dict[str, Any]:
-    order = allowed_order(order_id, account, (Role.CANTEEN, Role.ADMIN), canteen_action=True)
+    order = await allowed_order(order_id, account, (Role.CANTEEN, Role.ADMIN), canteen_action=True)
     if order["status"] != OrderStatus.PLACED.value:
         raise HTTPException(409, "Only placed orders can be accepted")
     order.update(
@@ -364,6 +432,7 @@ async def accept_order(order_id: str, body: AcceptOrderRequest = AcceptOrderRequ
         _dispatch_paid_order(order)
     else:
         order.update(status=OrderStatus.AVAILABLE_PENDING_PAYMENT.value)
+    await persist_order(order)
     await broadcast()
     return order_view(order, account)
 
@@ -397,6 +466,18 @@ async def _finalize_paid_order(
         updated_at=now_iso(),
     )
     _dispatch_paid_order(order, fast_demo=was_placed)
+    await persist_order(
+        order,
+        event={
+            "gateway": payment_gateway,
+            "event_type": "payment_verified",
+            "gateway_order_id": gateway_order_id,
+            "payment_id": payment_id,
+            "utr": None,
+            "amount_paise": int(order["total"]) * 100,
+            "status": "PAID",
+        },
+    )
     await broadcast()
 
 
@@ -415,7 +496,7 @@ async def payment_config(_: Account = Depends(current_account)) -> dict[str, Any
 
 @app.post("/api/orders/{order_id}/payment/create", response_model=CreatePaymentResponse)
 async def create_order_payment(order_id: str, account: Account = Depends(require_role(Role.STUDENT))) -> dict[str, Any]:
-    order = allowed_order(order_id, account, (Role.STUDENT,))
+    order = await allowed_order(order_id, account, (Role.STUDENT,))
     if order["payment_status"] == "PAID":
         raise HTTPException(409, "This order has already been paid")
     if order["payment_status"] == "PENDING_VERIFICATION":
@@ -431,6 +512,18 @@ async def create_order_payment(order_id: str, account: Account = Depends(require
         payment_mode=payload["mode"],
         updated_at=now_iso(),
     )
+    await persist_order(
+        order,
+        event={
+            "gateway": payload["mode"],
+            "event_type": "session_created",
+            "gateway_order_id": payload["gateway_order_id"],
+            "payment_id": None,
+            "utr": None,
+            "amount_paise": payload["amount"],
+            "status": "CREATED",
+        },
+    )
     return payload
 
 
@@ -440,7 +533,7 @@ async def verify_order_payment(
     body: VerifyPaymentRequest,
     account: Account = Depends(require_role(Role.STUDENT)),
 ) -> dict[str, Any]:
-    order = allowed_order(order_id, account, (Role.STUDENT,))
+    order = await allowed_order(order_id, account, (Role.STUDENT,))
     if order["payment_status"] == "PAID" and order.get("payment_id") == body.payment_id:
         return order_view(order, account)
     if order["status"] not in (OrderStatus.PLACED.value, OrderStatus.AVAILABLE_PENDING_PAYMENT.value):
@@ -546,7 +639,7 @@ async def submit_order_utr(
     body: SubmitUtrRequest,
     account: Account = Depends(require_role(Role.STUDENT)),
 ) -> dict[str, Any]:
-    order = allowed_order(order_id, account, (Role.STUDENT,))
+    order = await allowed_order(order_id, account, (Role.STUDENT,))
     if order["payment_status"] == "PAID":
         raise HTTPException(409, "This order has already been paid")
     if order["status"] not in (OrderStatus.PLACED.value, OrderStatus.AVAILABLE_PENDING_PAYMENT.value):
@@ -565,7 +658,9 @@ async def submit_order_utr(
     utr = body.utr.strip()
     if not is_plausible_utr(utr):
         raise HTTPException(422, "Enter the genuine 12-digit UPI UTR / reference number from your UPI app")
-    if any(other.get("payment_utr") == utr and other["id"] != order_id for other in orders.values()):
+    if any(other.get("payment_utr") == utr and other["id"] != order_id for other in orders.values()) or (
+        is_db_enabled() and await run_db(db_utr_exists, utr, order_id)
+    ):
         raise HTTPException(409, "This UTR number has already been used for another order")
 
     order.update(
@@ -580,6 +675,18 @@ async def submit_order_utr(
         payment_mode="direct_upi",
         updated_at=now_iso(),
     )
+    await persist_order(
+        order,
+        event={
+            "gateway": "direct_upi",
+            "event_type": "utr_submitted",
+            "gateway_order_id": body.gateway_order_id,
+            "payment_id": f"UTR-{utr}",
+            "utr": utr,
+            "amount_paise": int(order["total"]) * 100,
+            "status": "PENDING_VERIFICATION",
+        },
+    )
     await broadcast()
     return order_view(order, account)
 
@@ -590,19 +697,32 @@ async def confirm_order_utr(
     body: ConfirmUtrRequest,
     account: Account = Depends(require_role(Role.CANTEEN, Role.ADMIN)),
 ) -> dict[str, Any]:
-    order = allowed_order(order_id, account, (Role.CANTEEN, Role.ADMIN), canteen_action=True)
+    order = await allowed_order(order_id, account, (Role.CANTEEN, Role.ADMIN), canteen_action=True)
     if order["payment_status"] != "PENDING_VERIFICATION":
         raise HTTPException(409, "This order does not have a pending UPI UTR to verify")
     if order["status"] not in (OrderStatus.PLACED.value, OrderStatus.AVAILABLE_PENDING_PAYMENT.value):
         raise HTTPException(409, "This order cannot verify payment in its current state")
 
     if not body.approved:
+        rejected_utr = order.get("payment_utr")
         order.update(
             payment_status="UNPAID",
             payment_utr=None,
             payment_id=None,
             payment_note=(body.rejection_reason or "").strip() or "Payment not received yet. Verify your 12-digit UTR and resubmit.",
             updated_at=now_iso(),
+        )
+        await persist_order(
+            order,
+            event={
+                "gateway": "direct_upi",
+                "event_type": "utr_rejected",
+                "gateway_order_id": order.get("gateway_order_id"),
+                "payment_id": None,
+                "utr": rejected_utr,
+                "amount_paise": int(order["total"]) * 100,
+                "status": "REJECTED",
+            },
         )
         await broadcast()
         return order_view(order, account)
@@ -620,6 +740,18 @@ async def confirm_order_utr(
         updated_at=now_iso(),
     )
     _dispatch_paid_order(order)
+    await persist_order(
+        order,
+        event={
+            "gateway": "direct_upi",
+            "event_type": "utr_confirmed",
+            "gateway_order_id": order.get("gateway_order_id"),
+            "payment_id": order.get("payment_id"),
+            "utr": order.get("payment_utr"),
+            "amount_paise": int(order["total"]) * 100,
+            "status": "PAID",
+        },
+    )
     await broadcast()
     return order_view(order, account)
 
@@ -629,7 +761,7 @@ async def pay_order(order_id: str, account: Account = Depends(require_role(Role.
     config = get_payment_config()
     if config.mode in ("razorpay", "direct_upi"):
         raise HTTPException(400, "Complete UPI checkout and verification to pay for this order")
-    order = allowed_order(order_id, account, (Role.STUDENT,))
+    order = await allowed_order(order_id, account, (Role.STUDENT,))
     gateway_order_id = order.get("gateway_order_id") or f"order_sbx_{order['id']}_{secrets.token_hex(4)}"
     await _finalize_paid_order(
         order,
@@ -646,20 +778,21 @@ async def pay_order(order_id: str, account: Account = Depends(require_role(Role.
 
 @app.post("/api/orders/{order_id}/rider-accept")
 async def rider_accept(order_id: str, account: Account = Depends(require_role(Role.RIDER))) -> dict[str, Any]:
-    order = allowed_order(order_id, account, (Role.RIDER,))
+    order = await allowed_order(order_id, account, (Role.RIDER,))
     if order["status"] != OrderStatus.PREPARING_AWAITING_RIDER.value or order.get("rider_accepted"):
         raise HTTPException(409, "This delivery request is no longer available")
     if not simulator:
         raise HTTPException(503, "Rider dispatch is starting; try again shortly")
     simulator.accept_request(account.rider_id or "RIDER-01", order)
     order.update(rider_accepted=True, rider_status="HEADING_TO_CANTEEN", updated_at=now_iso())
+    await persist_order(order)
     await broadcast()
     return order_view(order, account)
 
 
 @app.post("/api/orders/{order_id}/handover")
 async def handover_order(order_id: str, account: Account = Depends(require_role(Role.CANTEEN, Role.ADMIN))) -> dict[str, Any]:
-    order = allowed_order(order_id, account, (Role.CANTEEN, Role.ADMIN), canteen_action=True)
+    order = await allowed_order(order_id, account, (Role.CANTEEN, Role.ADMIN), canteen_action=True)
     if order["status"] != OrderStatus.PREPARING_AWAITING_RIDER.value:
         raise HTTPException(409, "The order is not being prepared")
     refresh_order_metrics()
@@ -667,16 +800,17 @@ async def handover_order(order_id: str, account: Account = Depends(require_role(
         raise HTTPException(409, "Kitchen preparation is still in progress")
     rider = simulator.riders.get(order["rider_id"]) if simulator and order.get("rider_id") else None
     if not order.get("rider_accepted") or not rider or rider["status"] != "AT_CANTEEN":
-        raise HTTPException(409, "Ravi must accept the request and reach the canteen before handover")
+        raise HTTPException(409, "Rider must accept the request and reach the canteen before handover")
     simulator.handover(order["rider_id"], order)
     order.update(status=OrderStatus.OUT_FOR_DELIVERY.value, prep_remaining_sec=0, rider_status="OUT_FOR_DELIVERY", updated_at=now_iso())
+    await persist_order(order)
     await broadcast()
     return order_view(order, account)
 
 
 @app.post("/api/orders/{order_id}/verify-otp")
 async def verify_otp(order_id: str, body: VerifyOtpRequest, account: Account = Depends(require_role(Role.RIDER))) -> dict[str, Any]:
-    order = allowed_order(order_id, account, (Role.RIDER,))
+    order = await allowed_order(order_id, account, (Role.RIDER,))
     if order["status"] != OrderStatus.ARRIVED_AT_HOSTEL.value:
         raise HTTPException(409, "Mark arrival at the hostel before verifying delivery")
     if not secrets.compare_digest(order["otp"] or "", body.otp):
@@ -684,6 +818,7 @@ async def verify_otp(order_id: str, body: VerifyOtpRequest, account: Account = D
     order.update(status=OrderStatus.DELIVERED.value, updated_at=now_iso())
     if simulator:
         simulator.release(account.rider_id or "RIDER-01")
+    await persist_order(order)
     await broadcast()
     return order_view(order, account)
 
@@ -691,16 +826,17 @@ async def verify_otp(order_id: str, body: VerifyOtpRequest, account: Account = D
 @app.websocket("/ws/live")
 async def live(websocket: WebSocket) -> None:
     token = websocket.query_params.get("token", "")
-    if token not in SESSIONS:
+    account = await resolve_session(token)
+    if not account:
         await websocket.close(code=4401, reason="Sign in required")
         return
     await websocket.accept()
-    connections.add(websocket)
+    connections[websocket] = account
     try:
-        await websocket.send_json({**(simulator.snapshot() if simulator else {"type": "live", "riders": [], "routes": []}), "orders": visible_orders(SESSIONS[token])})
+        await websocket.send_json({**(simulator.snapshot() if simulator else {"type": "live", "riders": [], "routes": []}), "orders": visible_orders(account)})
         while True:
             await websocket.receive_text()
     except WebSocketDisconnect:
         pass
     finally:
-        connections.discard(websocket)
+        connections.pop(websocket, None)
