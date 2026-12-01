@@ -283,18 +283,24 @@ def db_utr_exists(utr: str, exclude_order_id: str) -> bool:
     return row is not None
 
 
-def db_get_stats(mem_user_count: int, mem_order_count: int, mem_active_orders: int) -> dict[str, Any]:
+def db_get_stats(
+    mem_user_count: int,
+    mem_order_count: int,
+    mem_active_orders: int,
+    mem_student_count: int | None = None,
+) -> dict[str, Any]:
     status_info = db_status()
     if not is_db_enabled():
+        students = mem_student_count if mem_student_count is not None else max(0, mem_user_count - 7)
         return {
             **status_info,
             "total_users": mem_user_count,
-            "students": max(0, mem_user_count - 7),
+            "students": students,
             "riders": len(DEFAULT_RIDERS),
             "total_orders": mem_order_count,
             "active_orders": mem_active_orders,
             "paid_orders": 0,
-            "capacity_target": "9,000+ users (set DATABASE_URL in backend/.env)",
+            "capacity_target": "9,000+ users (set DATABASE_URL in backend/.env for PostgreSQL persistence)",
         }
     with get_conn() as conn:
         counts = conn.execute(

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { api, getAdminStats } from '../api';
+import { api, getAdminStats, scaleAdminUsers } from '../api';
 import type { AdminStats, CampusGeoJSON, CancelReason, LiveSnapshot, Order, Session } from '../types';
 import Campus3DMap from './Campus3DMap';
 
@@ -26,12 +26,36 @@ export default function AdminDashboard({ session, orders, campus, live, onRefres
     catch (err) { setError(err instanceof Error ? err.message : 'Could not update order'); }
     finally { setBusyId(''); }
   }
+  async function handleScale(target: number) {
+    setBusyId('scale');
+    setError('');
+    try {
+      const updated = await scaleAdminUsers(session.token, target);
+      setStats(updated);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not scale users');
+    } finally {
+      setBusyId('');
+    }
+  }
   return <div className="mx-auto max-w-[1500px] space-y-6 px-4 py-7 sm:px-6">
     <div className="flex flex-wrap items-end justify-between gap-4">
       <div><div className="text-[10px] font-extrabold uppercase tracking-[.16em] text-swiggy-orange">Admin ops · campus live view</div><h1 className="mt-1 text-2xl font-extrabold">Campus operations</h1><p className="mt-1 text-sm text-slate-500">{(live?.riders.length ?? 12)} campus riders, road-snapped routes, and live order status.</p></div>
       {stats && (
-        <div className={`rounded-xl border px-3 py-2 text-xs font-extrabold ${stats.connected ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-amber-200 bg-amber-50 text-amber-900'}`}>
-          DB: {stats.connected ? 'PostgreSQL Connected' : 'In-Memory Fallback'} · {stats.total_users.toLocaleString()} users
+        <div className="flex flex-wrap items-center gap-2">
+          <div className={`rounded-xl border px-3 py-2 text-xs font-extrabold ${stats.connected ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-amber-200 bg-amber-50 text-amber-900'}`}>
+            DB: {stats.connected ? 'PostgreSQL Connected' : 'In-Memory Fallback'} · {stats.total_users.toLocaleString()} users
+          </div>
+          {[1200, 5000, 9000].map((target) => (
+            <button
+              key={target}
+              disabled={busyId === 'scale' || stats.students >= target}
+              onClick={() => void handleScale(target)}
+              className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-extrabold text-slate-700 hover:bg-orange-50 disabled:opacity-45"
+            >
+              Scale {target.toLocaleString()}
+            </button>
+          ))}
         </div>
       )}
     </div>

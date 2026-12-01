@@ -21,6 +21,7 @@ from models import (  # noqa: E402
     CreateOrderRequest,
     OrderItemInput,
     OrderStatus,
+    ScaleUsersRequest,
     SubmitUtrRequest,
     VerifyPaymentRequest,
 )
@@ -356,6 +357,13 @@ class PaymentFlowTests(unittest.IsolatedAsyncioTestCase):
         tok2, acc2 = await login("cb.sc.u4cse25999@cb.students.amrita.edu", "secret123")
         self.assertEqual(acc2.credential, "CB.SC.U4CSE25999")
         self.assertTrue(tok2)
+
+        admin = ACCOUNTS["Admin1"]
+        initial = await main.admin_stats(admin)
+        self.assertGreaterEqual(initial["students"], 1200)
+        scaled = await main.admin_scale_users(ScaleUsersRequest(target_count=9000), admin)
+        self.assertGreaterEqual(scaled["students"], 9000)
+        self.assertGreaterEqual(scaled["total_users"], 9007)
 
 
 if __name__ == "__main__":

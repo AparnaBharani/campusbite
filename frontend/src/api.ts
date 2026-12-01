@@ -66,6 +66,11 @@ export const getMenu = () => api<MenuItem[]>('/api/menu');
 export const getOrders = (token: string) => api<Order[]>('/api/orders', token);
 export const getCampusMap = (token: string) => api<CampusGeoJSON>('/api/campus/map', token);
 export const getAdminStats = (token: string) => api<AdminStats>('/api/admin/stats', token);
+export const scaleAdminUsers = (token: string, targetCount: number) =>
+  api<AdminStats & { added: number }>('/api/admin/scale-users', token, {
+    method: 'POST',
+    body: JSON.stringify({ target_count: targetCount }),
+  });
 export const getPaymentConfig = (token: string) => api<PaymentConfigInfo>('/api/payments/config', token);
 export const createOrderPayment = (orderId: string, token: string) =>
   api<PaymentOrderSession>(`/api/orders/${orderId}/payment/create`, token, { method: 'POST' });

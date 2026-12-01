@@ -15,9 +15,9 @@ from uuid import uuid4
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
-from auth import Account, _MEM_USERS, current_account, login, register_student, require_role, resolve_session
+from auth import Account, _MEM_USERS, current_account, login, register_student, require_role, resolve_session, scale_memory_students
 from campus_map import CANTEENS, DESTINATIONS, CampusMap
-from db import DEFAULT_MENU, close_db, db_status, init_db, is_db_enabled, run_db
+from db import DEFAULT_MENU, close_db, db_status, get_conn, init_db, is_db_enabled, run_db, seed_students
 from gps_simulator import GpsSimulator
 from models import (
     AcceptOrderRequest,
@@ -31,6 +31,7 @@ from models import (
     OrderStatus,
     RegisterRequest,
     Role,
+    ScaleUsersRequest,
     SubmitUtrRequest,
     VerifyOtpRequest,
     VerifyPaymentRequest,
@@ -276,9 +277,32 @@ async def auth_register(body: RegisterRequest) -> LoginResponse:
 async def admin_stats(_: Account = Depends(require_role(Role.ADMIN))) -> dict[str, Any]:
     terminal = (OrderStatus.DELIVERED.value, OrderStatus.CANCELLED.value)
     mem_active = sum(1 for item in orders.values() if item["status"] not in terminal)
+    mem_students = sum(1 for row in _MEM_USERS.values() if row["role"] == "STUDENT")
     if is_db_enabled():
-        return await run_db(db_get_stats, len(_MEM_USERS), len(orders), mem_active)
-    return db_get_stats(len(_MEM_USERS), len(orders), mem_active)
+        return await run_db(db_get_stats, len(_MEM_USERS), len(orders), mem_active, mem_students)
+    return db_get_stats(len(_MEM_USERS), len(orders), mem_active, mem_students)
+
+
+@app.post("/api/admin/scale-users")
+async def admin_scale_users(
+    body: ScaleUsersRequest,
+    _: Account = Depends(require_role(Role.ADMIN)),
+) -> dict[str, Any]:
+    if is_db_enabled():
+        def _scale_db() -> int:
+            with get_conn() as conn:
+                added = seed_students(conn, target_count=body.target_count)
+                conn.commit()
+                return added
+        added = await run_db(_scale_db)
+    else:
+        added = scale_memory_students(body.target_count)
+
+    terminal = (OrderStatus.DELIVERED.value, OrderStatus.CANCELLED.value)
+    mem_active = sum(1 for item in orders.values() if item["status"] not in terminal)
+    mem_students = sum(1 for row in _MEM_USERS.values() if row["role"] == "STUDENT")
+    stats = await run_db(db_get_stats, len(_MEM_USERS), len(orders), mem_active, mem_students) if is_db_enabled() else db_get_stats(len(_MEM_USERS), len(orders), mem_active, mem_students)
+    return {"added": added, **stats}
 
 
 @app.get("/api/auth/me")

@@ -21,7 +21,7 @@ class Account:
     email: str | None = None
 
 
-def _build_memory_accounts() -> dict[str, dict[str, Any]]:
+def _build_memory_accounts(student_target: int = 1200) -> dict[str, dict[str, Any]]:
     data: dict[str, dict[str, Any]] = {}
     for cred, email, name, role, canteens, rider_id in CORE_ACCOUNTS:
         data[cred.lower()] = {
@@ -34,14 +34,49 @@ def _build_memory_accounts() -> dict[str, dict[str, Any]]:
             "password_hash": None,
             "is_active": True,
         }
+    _fill_memory_students(data, target_count=student_target)
     return data
+
+
+def _fill_memory_students(store: dict[str, dict[str, Any]], target_count: int) -> int:
+    batches = [
+        ("AIE", 24), ("CSE", 24), ("ECE", 24), ("EEE", 24), ("MEE", 24),
+        ("AIE", 25), ("CSE", 25), ("ECE", 25), ("CYB", 25),
+    ]
+    current_students = sum(1 for row in store.values() if row["role"] == "STUDENT")
+    added = 0
+    seq = 1
+    while current_students < target_count:
+        dept, year = batches[(seq - 1) % len(batches)]
+        roll_num = 10001 + ((seq - 1) // len(batches))
+        cred = f"CB.SC.U4{dept}{year}{roll_num:05d}"
+        key = cred.lower()
+        if key not in store:
+            store[key] = {
+                "credential": cred,
+                "email": f"{key}@cb.students.amrita.edu",
+                "name": f"Student {cred}",
+                "role": "STUDENT",
+                "canteens": (),
+                "rider_id": None,
+                "password_hash": None,
+                "is_active": True,
+            }
+            current_students += 1
+            added += 1
+        seq += 1
+    return added
+
+
+def scale_memory_students(target_count: int) -> int:
+    return _fill_memory_students(_MEM_USERS, target_count=target_count)
 
 
 ACCOUNTS: dict[str, Account] = {
     cred: Account(cred, Role(role), name, tuple(canteens), rider_id, email)
     for cred, email, name, role, canteens, rider_id in CORE_ACCOUNTS
 }
-_MEM_USERS: dict[str, dict[str, Any]] = _build_memory_accounts()
+_MEM_USERS: dict[str, dict[str, Any]] = _build_memory_accounts(1200)
 SESSIONS: dict[str, Account] = {}
 
 

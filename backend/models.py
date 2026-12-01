@@ -151,6 +151,10 @@ class ConfirmUtrRequest(BaseModel):
         return value
 
 
+class ScaleUsersRequest(BaseModel):
+    target_count: int = Field(ge=100, le=25000)
+
+
 class CreatePaymentResponse(BaseModel):
     mode: Literal["razorpay", "direct_upi", "sandbox"]
     order_id: str
