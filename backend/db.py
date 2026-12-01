@@ -63,9 +63,20 @@ _SESSION_SECRET = os.environ.get("SESSION_SECRET", "").strip() or secrets.token_
 
 
 def get_database_url() -> str | None:
-    local_env = load_local_env()
-    url = os.environ.get("DATABASE_URL", "").strip() or local_env.get("DATABASE_URL", "").strip()
-    return url or None
+    env_url = os.environ.get("DATABASE_URL", "").strip()
+    if env_url:
+        return env_url
+    backend_env = Path(__file__).resolve().parent / ".env"
+    if backend_env.is_file():
+        for raw_line in backend_env.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            if key.strip() == "DATABASE_URL":
+                cleaned = value.strip().strip('"').strip("'")
+                return cleaned or None
+    return None
 
 
 def hash_session_token(token: str) -> str:
@@ -135,7 +146,8 @@ def init_db(database_url: str | None = None, *, seed_count: int = DEFAULT_SEED_U
             conninfo=url,
             min_size=min_size,
             max_size=max_size,
-            kwargs={"row_factory": dict_row},
+            timeout=5.0,
+            kwargs={"row_factory": dict_row, "connect_timeout": 3},
             open=True,
         )
         with pool.connection() as conn:
