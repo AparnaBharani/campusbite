@@ -3,7 +3,7 @@ export type OrderStatus = 'PLACED' | 'CANCELLED' | 'AVAILABLE_PENDING_PAYMENT' |
 export type CancelReason = 'Food Over' | 'Bad Weather - Cannot Deliver' | 'Delivery Partner Unavailable';
 
 export interface Session { token: string; role: Role; name: string; credential: string; canteens: string[]; rider_id: string | null }
-export interface MenuItem { id: number; name: string; canteen: string; price: number; category: string; vegetarian: boolean; rating: number; available: boolean }
+export interface MenuItem { id: number; name: string; canteen: string; price: number; category: string; vegetarian: boolean; rating: number; available: boolean; prep_minutes?: number }
 export interface OrderItem { item_id: number; name: string; quantity: number; unit_price: number; vegetarian: boolean }
 export interface Order {
   id: string; student: string; canteen: string; destination: string; items: OrderItem[]; total: number;
@@ -15,6 +15,8 @@ export interface Order {
   otp?: string; rider_id: string | null; rider_name: string | null; created_at: string; updated_at: string;
   rider_status: string | null; rider_accepted: boolean; rider_requested_at: number | null;
   prep_minutes: number; prep_duration_sec: number; prep_remaining_sec: number; prep_started_at: number | null;
+  ready_for_pickup?: boolean; batch_id?: string | null; batch_size?: number; batched_with?: string[];
+  delivery_slot?: string | null; jit_state?: string | null; jit_hold_min?: number; estimated_delivery_min?: number;
   travel_eta_sec: number; total_eta_min: number; remaining_meters: number; pickup_remaining_meters: number; road_distance_m: number;
 }
 export interface PaymentOrderSession {
@@ -46,6 +48,93 @@ export interface SubmitUtrPayload {
   utr: string;
   payment_app: string;
   upi_id?: string;
+}
+export interface AdminStats {
+  backend: string;
+  connected: boolean;
+  error: string | null;
+  total_users: number;
+  students: number;
+  riders: number;
+  total_orders: number;
+  active_orders: number;
+  paid_orders: number;
+  capacity_target: string;
+}
+export interface DispatchRiderRuntime {
+  id: string;
+  name: string;
+  coord: [number, number];
+  active_orders: string[];
+  completed_deliveries_today: number;
+  available: boolean;
+  unavailable_reason: string | null;
+}
+export interface CostMatrixRow {
+  rider_id: string;
+  rider_name: string;
+  order_ids: string[];
+  canteen: string;
+  destinations: string[];
+  first_mile_min: number;
+  active_order_load: number;
+  completed_deliveries_today: number;
+  order_wait_min: number;
+  batch_bonus: number;
+  total_cost: number;
+  eligible: boolean;
+  chosen: boolean;
+  reason: string;
+}
+export interface DeliverySlot {
+  id: string;
+  label: string;
+  recommended: boolean;
+  note: string;
+}
+export interface FleetUtilization {
+  active_orders: number;
+  total_riders: number;
+  available_riders: number;
+  max_batch_capacity: number;
+  total_capacity: number;
+  utilization_pct: number;
+  surge_threshold_pct: number;
+  peak_surge_active: boolean;
+  delivery_slots: DeliverySlot[];
+}
+export interface DispatchEvent {
+  id: string;
+  timestamp: string;
+  ts_epoch: number;
+  type: string;
+  order_id: string | null;
+  rider_id: string | null;
+  message: string;
+  metadata: Record<string, unknown>;
+}
+export interface JitInfo {
+  order_id: string;
+  remaining_prep_min: number;
+  min_first_mile_min: number;
+  last_mile_min: number;
+  jit_hold_min: number;
+  ready_for_dispatch: boolean;
+  jit_badge: string;
+  estimated_delivery_min: number;
+}
+export interface DispatchState {
+  riders: DispatchRiderRuntime[];
+  weights: {
+    w1_first_mile: number;
+    w2_active_load: number;
+    w3_fatigue: number;
+    w4_wait_time: number;
+  };
+  orders_jit: Record<string, JitInfo>;
+  cost_matrix: CostMatrixRow[];
+  utilization: FleetUtilization;
+  event_log: DispatchEvent[];
 }
 export interface VerifyPaymentPayload {
   gateway_order_id: string;

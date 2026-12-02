@@ -35,7 +35,23 @@ class CancelReason(str, Enum):
 
 
 class LoginRequest(BaseModel):
-    credential: str = Field(min_length=1, max_length=80)
+    credential: str = Field(min_length=1, max_length=120)
+    password: str | None = Field(default=None, max_length=128)
+
+
+class RegisterRequest(BaseModel):
+    credential: str = Field(min_length=3, max_length=40, pattern=r"^[A-Za-z0-9._-]+$")
+    name: str = Field(min_length=2, max_length=80)
+    email: str = Field(min_length=6, max_length=120)
+    password: str = Field(min_length=6, max_length=128)
+
+    @field_validator("email")
+    @classmethod
+    def valid_campus_email(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if "@" not in cleaned or "." not in cleaned.split("@", 1)[1]:
+            raise ValueError("Enter a valid campus email address")
+        return cleaned
 
 
 class LoginResponse(BaseModel):
@@ -56,11 +72,25 @@ class CreateOrderRequest(BaseModel):
     canteen: str
     items: list[OrderItemInput] = Field(min_length=1, max_length=20)
     destination: str
+    delivery_slot: str | None = Field(default=None, max_length=40)
 
     @field_validator("canteen", "destination")
     @classmethod
     def strip_text(cls, value: str) -> str:
         return value.strip()
+
+
+class AutoAssignRequest(BaseModel):
+    force_jit: bool = False
+
+
+class ManualAssignRequest(BaseModel):
+    order_id: str = Field(min_length=2, max_length=40)
+    rider_id: str = Field(min_length=2, max_length=40)
+
+
+class SimulateDropRequest(BaseModel):
+    reason: str = Field(default="Rider breakdown / cancellation", min_length=2, max_length=120)
 
 
 class CancelOrderRequest(BaseModel):
@@ -135,6 +165,10 @@ class ConfirmUtrRequest(BaseModel):
         return value
 
 
+class ScaleUsersRequest(BaseModel):
+    target_count: int = Field(ge=100, le=25000)
+
+
 class CreatePaymentResponse(BaseModel):
     mode: Literal["razorpay", "direct_upi", "sandbox"]
     order_id: str
@@ -189,6 +223,14 @@ class Order(BaseModel):
     prep_duration_sec: int = 360
     prep_remaining_sec: int = 0
     prep_started_at: float | None = None
+    ready_for_pickup: bool = False
+    batch_id: str | None = None
+    batch_size: int = 1
+    batched_with: list[str] = []
+    delivery_slot: str | None = None
+    jit_state: str | None = None
+    jit_hold_min: float = 0.0
+    estimated_delivery_min: float = 0.0
     travel_eta_sec: int = 0
     total_eta_min: int = 0
     remaining_meters: int = 0

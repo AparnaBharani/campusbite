@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { CampusGeoJSON, LiveSnapshot, MenuItem, Order, PaymentConfigInfo, PaymentOrderSession, Session, SubmitUtrPayload, VerifyPaymentPayload } from './types';
+import type { AdminStats, CampusGeoJSON, CostMatrixRow, DispatchState, FleetUtilization, LiveSnapshot, MenuItem, Order, PaymentConfigInfo, PaymentOrderSession, Session, SubmitUtrPayload, VerifyPaymentPayload } from './types';
 
 const API_BASE = (import.meta.env.VITE_API_URL as string | undefined)?.replace(/\/$/, '') ?? '';
 
@@ -16,11 +16,24 @@ export async function api<T>(path: string, token?: string, init: RequestInit = {
   return response.json() as Promise<T>;
 }
 
-export async function login(credential: string): Promise<Session> {
+export async function login(credential: string, password?: string): Promise<Session> {
   const result = await api<Omit<Session, 'token'> & { token: string }>('/api/auth/login', undefined, {
-    method: 'POST', body: JSON.stringify({ credential }),
+    method: 'POST',
+    body: JSON.stringify({ credential, ...(password ? { password } : {}) }),
   });
   return result;
+}
+
+export async function registerStudent(payload: {
+  credential: string;
+  name: string;
+  email: string;
+  password: string;
+}): Promise<Session> {
+  return api<Session>('/api/auth/register', undefined, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
 }
 
 export function useLive(token: string | null) {
@@ -52,6 +65,37 @@ export function useLive(token: string | null) {
 export const getMenu = () => api<MenuItem[]>('/api/menu');
 export const getOrders = (token: string) => api<Order[]>('/api/orders', token);
 export const getCampusMap = (token: string) => api<CampusGeoJSON>('/api/campus/map', token);
+export const getAdminStats = (token: string) => api<AdminStats>('/api/admin/stats', token);
+export const scaleAdminUsers = (token: string, targetCount: number) =>
+  api<AdminStats & { added: number }>('/api/admin/scale-users', token, {
+    method: 'POST',
+    body: JSON.stringify({ target_count: targetCount }),
+  });
+export const getDispatchUtilization = (token: string) => api<FleetUtilization>('/api/dispatch/utilization', token);
+export const getDispatchState = (token: string) => api<DispatchState>('/api/dispatch/state', token);
+export const autoAssignDispatch = (token: string, forceJit = false) =>
+  api<{ assigned_count: number; assigned_order_ids: string[]; cost_matrix: CostMatrixRow[]; utilization: FleetUtilization }>(
+    '/api/dispatch/auto-assign',
+    token,
+    { method: 'POST', body: JSON.stringify({ force_jit: forceJit }) },
+  );
+export const manualAssignDispatch = (token: string, orderId: string, riderId: string) =>
+  api<Order>('/api/dispatch/manual-assign', token, {
+    method: 'POST',
+    body: JSON.stringify({ order_id: orderId, rider_id: riderId }),
+  });
+export const restoreDispatchRider = (token: string, riderId: string) =>
+  api<{ status: string; rider_id: string }>(`/api/dispatch/riders/${riderId}/restore`, token, { method: 'POST' });
+export const simulateRiderDrop = (token: string, orderId: string, reason = 'Rider breakdown / cancellation') =>
+  api<{ dropped_rider_id: string; released_order_ids: string[]; reassigned_order_ids: string[]; cost_matrix: CostMatrixRow[]; order: Order }>(
+    `/api/orders/${orderId}/simulate-drop`,
+    token,
+    { method: 'POST', body: JSON.stringify({ reason }) },
+  );
+export const simulatePeakBurst = (token: string) =>
+  api<{ created_order_ids: string[]; utilization: FleetUtilization }>('/api/dispatch/simulate-burst', token, { method: 'POST' });
+export const markOrderReady = (token: string, orderId: string) =>
+  api<Order>(`/api/orders/${orderId}/ready`, token, { method: 'POST' });
 export const getPaymentConfig = (token: string) => api<PaymentConfigInfo>('/api/payments/config', token);
 export const createOrderPayment = (orderId: string, token: string) =>
   api<PaymentOrderSession>(`/api/orders/${orderId}/payment/create`, token, { method: 'POST' });

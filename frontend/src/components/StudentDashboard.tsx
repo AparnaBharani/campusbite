@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
-import { api, createOrderPayment, getMenu, getPaymentConfig, submitOrderUtr, verifyOrderPayment } from '../api';
+import { api, createOrderPayment, getDispatchUtilization, getMenu, getPaymentConfig, submitOrderUtr, verifyOrderPayment } from '../api';
 import { openRazorpayCheckout } from '../razorpay';
-import type { CampusGeoJSON, LiveSnapshot, MenuItem, Order, PaymentConfigInfo, PaymentOrderSession, Session, SubmitUtrPayload, VerifyPaymentPayload } from '../types';
+import type { CampusGeoJSON, FleetUtilization, LiveSnapshot, MenuItem, Order, PaymentConfigInfo, PaymentOrderSession, Session, SubmitUtrPayload, VerifyPaymentPayload } from '../types';
 import OrderTrackerModal from './OrderTrackerModal';
 import UpiPaymentModal from './UpiPaymentModal';
 
@@ -21,10 +21,13 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
   const [trackerId, setTrackerId] = useState<string | null>(null); const [error, setError] = useState(''); const [busy, setBusy] = useState(false);
   const [pendingCheckout, setPendingCheckout] = useState<{ order: Order; paymentSession: PaymentOrderSession } | null>(null);
   const [paymentConfig, setPaymentConfig] = useState<PaymentConfigInfo | null>(null);
+  const [utilization, setUtilization] = useState<FleetUtilization | null>(null);
+  const [deliverySlot, setDeliverySlot] = useState<string>('SLOT_NOW');
   const [selectedUpiOption, setSelectedUpiOption] = useState<string>('Google Pay');
   const [customUpiId, setCustomUpiId] = useState('');
   useEffect(() => { getMenu().then(setMenu).catch((err) => setError(err.message)); }, []);
   useEffect(() => { getPaymentConfig(session.token).then(setPaymentConfig).catch(() => {}); }, [session.token]);
+  useEffect(() => { getDispatchUtilization(session.token).then(setUtilization).catch(() => {}); }, [session.token, orders.length, live?.timestamp]);
   const items = useMemo(() => menu.filter((item) => item.canteen === canteen && item.vegetarian && item.available), [menu, canteen]);
   const activeOrder = useMemo(() => orders.find((order) => order.status !== 'DELIVERED' && order.status !== 'CANCELLED') ?? null, [orders]);
   const count = Object.values(cart).reduce((sum, quantity) => sum + quantity, 0);
@@ -37,6 +40,7 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
       body: JSON.stringify({
         canteen,
         destination,
+        delivery_slot: utilization?.peak_surge_active ? deliverySlot : null,
         items: Object.entries(cart).filter(([, quantity]) => quantity > 0).map(([item_id, quantity]) => ({ item_id: Number(item_id), quantity })),
       }),
     });
@@ -117,6 +121,14 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
   const trackerOrder = orders.find((order) => order.id === trackerId) ?? null;
   return <div className="mx-auto max-w-7xl px-4 py-6 sm:px-6 lg:px-8">
     <section className="overflow-hidden rounded-3xl bg-[#fff5ed] p-6 sm:p-9"><div className="max-w-2xl"><div className="text-[10px] font-extrabold uppercase tracking-[.18em] text-swiggy-orange">Amrita Ettimadai · Campus delivery</div><h1 className="mt-2 text-3xl font-extrabold tracking-tight sm:text-4xl">Good food, right at your hostel.</h1><p className="mt-2 text-sm leading-relaxed text-slate-600">Order vegetarian favourites from campus canteens and follow your rider across the 3D campus map.</p></div></section>
+    {utilization?.peak_surge_active && (
+      <div role="status" className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-300 bg-amber-50 px-5 py-3.5 text-xs text-amber-950">
+        <div>
+          <span className="inline-flex rounded-full bg-amber-200 px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wider text-amber-950">Peak-Hour Surge · {utilization.utilization_pct}% Fleet Utilization</span>
+          <p className="mt-1 font-semibold">High campus lunch demand ({utilization.active_orders}/{utilization.total_capacity} rider slots active). Choose a time-boxed delivery slot in your cart to avoid queue delays.</p>
+        </div>
+      </div>
+    )}
     <div className="mt-7 grid gap-6 lg:grid-cols-[minmax(0,1fr)_340px]">
       <section>
         <div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="text-xl font-extrabold">Canteen menu</h2><p className="mt-1 text-xs text-slate-500">Fresh vegetarian picks from around campus</p></div><select value={canteen} onChange={(event) => { setCanteen(event.target.value); setCart({}); }} className="rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-xs font-bold outline-none focus:border-swiggy-orange">
@@ -126,7 +138,7 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
         <div className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
           {items.map((item) => <article key={item.id} className="rounded-2xl border border-slate-100 bg-white p-4 shadow-card transition hover:-translate-y-0.5 hover:shadow-lift">
             <div className="flex items-start justify-between"><span className="grid h-11 w-11 place-items-center rounded-xl bg-emerald-50 text-xl">{item.category === 'Drinks' ? '🍋' : item.category === 'Meals' ? '🍛' : item.category === 'Rolls' ? '🌯' : '🥪'}</span><span className="rounded-lg bg-emerald-50 px-2 py-1 text-[9px] font-extrabold text-emerald-700">VEG · ★ {item.rating}</span></div>
-            <h3 className="mt-4 text-sm font-extrabold">{item.name}</h3><p className="mt-1 text-[10px] font-semibold text-slate-500">{item.category} · {item.canteen}</p>
+            <h3 className="mt-4 text-sm font-extrabold">{item.name}</h3><p className="mt-1 text-[10px] font-semibold text-slate-500">{item.category} · {item.canteen} · ~{item.prep_minutes ?? 4}m prep</p>
             <div className="mt-4 flex items-center justify-between"><span className="text-sm font-extrabold">₹{item.price}</span>{cart[item.id] ? <div className="flex items-center gap-3 rounded-lg border border-orange-200 px-2 py-1 text-sm font-extrabold text-swiggy-orange"><button onClick={() => setCart((value) => ({ ...value, [item.id]: Math.max(0, (value[item.id] ?? 0)-1) }))}>−</button><span>{cart[item.id]}</span><button onClick={() => setCart((value) => ({ ...value, [item.id]: (value[item.id] ?? 0)+1 }))}>+</button></div> : <button onClick={() => setCart((value) => ({ ...value, [item.id]: 1 }))} className="rounded-lg border border-orange-200 px-4 py-1.5 text-xs font-extrabold text-swiggy-orange hover:bg-orange-50">ADD</button>}</div>
           </article>)}
           {!items.length && <div className="rounded-2xl bg-slate-50 p-6 text-xs text-slate-500">Loading campus menu…</div>}
@@ -135,6 +147,16 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
       <aside className="space-y-4">
         <section className="rounded-2xl border border-slate-100 bg-white p-5 shadow-card"><div className="flex items-center justify-between"><h2 className="text-sm font-extrabold">Your campus cart</h2><span className="rounded-full bg-orange-50 px-2.5 py-1 text-[10px] font-extrabold text-swiggy-orange">{count} items</span></div>
           <label className="mt-4 block text-[10px] font-extrabold uppercase tracking-wider text-slate-500">Drop-off point<select value={destination} onChange={(event) => setDestination(event.target.value)} className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-xs font-bold normal-case tracking-normal text-slate-800 outline-none focus:border-swiggy-orange">{destinations.map((place) => <option key={place}>{place}</option>)}</select></label>
+          {utilization?.peak_surge_active && (
+            <label className="mt-3 block text-[10px] font-extrabold uppercase tracking-wider text-amber-800">
+              Peak-hour delivery slot
+              <select value={deliverySlot} onChange={(event) => setDeliverySlot(event.target.value)} className="mt-1.5 w-full rounded-xl border border-amber-300 bg-amber-50 px-3 py-2.5 text-xs font-bold normal-case tracking-normal text-amber-950 outline-none">
+                {utilization.delivery_slots.map((slot) => (
+                  <option key={slot.id} value={slot.id}>{slot.label} ({slot.note})</option>
+                ))}
+              </select>
+            </label>
+          )}
           <div className="mt-4 space-y-2 border-t border-slate-100 pt-3 text-xs"><div className="flex justify-between text-slate-500"><span>Item total</span><span>₹{subtotal}</span></div><div className="flex justify-between text-slate-500"><span>Campus delivery</span><span>₹{count ? 25 : 0}</span></div><div className="flex justify-between border-t border-slate-100 pt-2 text-sm font-extrabold"><span>To pay</span><span>₹{total}</span></div></div>
           {activeOrder ? (
             <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-950">
