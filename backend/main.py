@@ -19,8 +19,18 @@ from auth import Account, _MEM_USERS, current_account, login, register_student, 
 from campus_map import CANTEENS, DESTINATIONS, CampusMap
 from db import DEFAULT_MENU, close_db, db_status, get_conn, init_db, is_db_enabled, run_db, seed_students
 from gps_simulator import GpsSimulator
+from load_balancer import (
+    DEFAULT_WEIGHTS,
+    DispatchTracker,
+    MENU_PREP_MINUTES,
+    build_distance_matrix,
+    compute_fleet_utilization,
+    compute_jit_status,
+    solve_min_cost_bipartite_matching,
+)
 from models import (
     AcceptOrderRequest,
+    AutoAssignRequest,
     CancelOrderRequest,
     CancelReason,
     ConfirmUtrRequest,
@@ -28,10 +38,12 @@ from models import (
     CreatePaymentResponse,
     LoginRequest,
     LoginResponse,
+    ManualAssignRequest,
     OrderStatus,
     RegisterRequest,
     Role,
     ScaleUsersRequest,
+    SimulateDropRequest,
     SubmitUtrRequest,
     VerifyOtpRequest,
     VerifyPaymentRequest,
@@ -60,6 +72,7 @@ logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("campusbite")
 campus = CampusMap()
 simulator: GpsSimulator | None = None
+dispatcher = DispatchTracker()
 orders: dict[str, dict[str, Any]] = {}
 connections: dict[WebSocket, Account] = {}
 menu: list[dict[str, Any]] = [dict(item) for item in DEFAULT_MENU]
@@ -129,11 +142,28 @@ def refresh_order_metrics() -> list[dict[str, Any]]:
             order["remaining_meters"] = 0
             order["pickup_remaining_meters"] = 0
             order["travel_eta_sec"] = 0
+        elif status in (OrderStatus.PLACED.value, OrderStatus.AVAILABLE_PENDING_PAYMENT.value, OrderStatus.PREPARING.value):
+            deadline = order.get("prep_started_at")
+            if order.get("ready_for_pickup"):
+                order["prep_remaining_sec"] = 0
+            elif deadline:
+                order["prep_remaining_sec"] = max(0, math.ceil(order["prep_duration_sec"] - (now - deadline)))
+            else:
+                order["prep_remaining_sec"] = order["prep_duration_sec"]
+            order["travel_eta_sec"] = 0
+            order["remaining_meters"] = 0
+            order["pickup_remaining_meters"] = 0
         else:
             order["prep_remaining_sec"] = 0
             order["travel_eta_sec"] = 0
             order["remaining_meters"] = 0
             order["pickup_remaining_meters"] = 0
+        jit = compute_jit_status(order, dispatcher.riders, now=now)
+        order["jit_state"] = jit["jit_badge"]
+        order["jit_hold_min"] = jit["jit_hold_min"]
+        order["estimated_delivery_min"] = jit["estimated_delivery_min"]
+        if status == OrderStatus.PREPARING.value:
+            dispatcher.record_jit_if_held(order["id"], jit)
         order["total_eta_min"] = math.ceil((order["prep_remaining_sec"] + order["travel_eta_sec"]) / 60)
     return changed
 
@@ -157,6 +187,13 @@ def auto_progress_demo_orders() -> list[dict[str, Any]]:
     now = time.time()
     changed: list[dict[str, Any]] = []
     for order in list(orders.values()):
+        if order["status"] == OrderStatus.PREPARING.value and order.get("payment_status") == "PAID" and not order.get("rider_id"):
+            if order.get("auto_dispatch_eligible", True):
+                jit = compute_jit_status(order, dispatcher.riders, now=now)
+                if jit["ready_for_dispatch"]:
+                    assigned = _assign_orders_with_bipartite([order])
+                    changed.extend(assigned)
+            continue
         if order["status"] != OrderStatus.PREPARING_AWAITING_RIDER.value:
             continue
         rider_id = order.get("rider_id")
@@ -362,6 +399,7 @@ async def create_order(body: CreateOrderRequest, account: Account = Depends(requ
         selected.append({"item_id": item["id"], "name": item["name"], "quantity": requested.quantity,
                          "unit_price": item["price"], "vegetarian": item["vegetarian"]})
     timestamp = now_iso()
+    item_prep = max((MENU_PREP_MINUTES.get(item["item_id"], 4) for item in selected), default=4)
     order = {"id": str(uuid4())[:8].upper(), "student": account.credential, "canteen": body.canteen,
              "destination": body.destination, "items": selected,
              "total": sum(item["quantity"] * item["unit_price"] for item in selected) + 25,
@@ -371,7 +409,9 @@ async def create_order(body: CreateOrderRequest, account: Account = Depends(requ
              "gateway_order_id": None, "upi_id": None, "payment_mode": None,
              "otp": None, "rider_id": None, "rider_name": None,
              "rider_status": None, "rider_accepted": False, "rider_requested_at": None,
-             "prep_minutes": 6, "prep_duration_sec": 360, "prep_remaining_sec": 0, "prep_started_at": None,
+             "prep_minutes": item_prep, "prep_duration_sec": item_prep * 60, "prep_remaining_sec": item_prep * 60, "prep_started_at": None,
+             "ready_for_pickup": False, "batch_id": None, "batch_size": 1, "batched_with": [],
+             "delivery_slot": body.delivery_slot, "jit_state": None, "jit_hold_min": 0.0, "estimated_delivery_min": 0.0,
              "travel_eta_sec": 0, "total_eta_min": 0, "remaining_meters": 0, "pickup_remaining_meters": 0, "road_distance_m": 0,
              "created_at": timestamp, "updated_at": timestamp}
     orders[order["id"]] = order
@@ -381,6 +421,11 @@ async def create_order(body: CreateOrderRequest, account: Account = Depends(requ
     except Exception:
         orders.pop(order["id"], None)
         raise
+    dispatcher.emit_event(
+        "OrderCreated",
+        f"Order #{order['id']} placed by {account.credential} ({body.canteen} -> {body.destination}, prep {item_prep}m)",
+        order_id=order["id"],
+    )
     await broadcast()
     return order_view(order, account)
 
@@ -395,27 +440,88 @@ async def cancel_order(order_id: str, body: CancelOrderRequest, account: Account
             raise HTTPException(409, "Orders with submitted or verified payments can only be cancelled by the canteen or admin")
         reason = CancelReason.STUDENT_CANCELLED.value
     else:
-        if order["status"] not in (OrderStatus.PLACED.value, OrderStatus.AVAILABLE_PENDING_PAYMENT.value, OrderStatus.PREPARING_AWAITING_RIDER.value):
+        if order["status"] not in (
+            OrderStatus.PLACED.value,
+            OrderStatus.AVAILABLE_PENDING_PAYMENT.value,
+            OrderStatus.PREPARING.value,
+            OrderStatus.PREPARING_AWAITING_RIDER.value,
+        ):
             raise HTTPException(409, "An order can only be cancelled before handover to the rider")
         reason = body.reason.value
     order.update(status=OrderStatus.CANCELLED.value, cancel_reason=reason, updated_at=now_iso())
     if simulator and order.get("rider_id"):
-        simulator.release(order["rider_id"])
+        simulator.release(order["rider_id"], order["id"])
+        dispatcher.release_order_from_rider(order["rider_id"], order["id"])
     await persist_order(order)
     await broadcast()
     return order_view(order, account)
 
 
+def _assign_orders_with_bipartite(target_orders: list[dict[str, Any]], *, allow_batching: bool = True) -> list[dict[str, Any]]:
+    if not simulator or not target_orders:
+        return []
+    result = solve_min_cost_bipartite_matching(
+        target_orders,
+        dispatcher.riders,
+        dispatcher.weights,
+        all_orders=orders,
+        allow_batching=allow_batching,
+    )
+    dispatcher.last_cost_matrix = result["cost_matrix"]
+    assigned_orders: list[dict[str, Any]] = []
+    for match in result["assignments"]:
+        rider_id = match["rider_id"]
+        batch_id = f"BATCH-{str(uuid4())[:6].upper()}" if match["batched"] else None
+        order_ids = match["order_ids"]
+        dispatcher.emit_event(
+            "BipartiteMatched",
+            f"Matched {order_ids} -> {match['rider_name']} ({rider_id}) | cost={match['total_cost']} | batched={match['batched']}",
+            order_id=order_ids[0],
+            rider_id=rider_id,
+            metadata=match,
+        )
+        for oid in order_ids:
+            order = orders.get(oid)
+            if not order:
+                continue
+            if hasattr(simulator, "assign_specific_rider"):
+                simulator.assign_specific_rider(rider_id, order)
+            else:
+                simulator.request_rider(order)
+            dispatcher.sync_rider_from_order_assignment(rider_id, oid)
+            otp = order.get("otp") or new_delivery_otp()
+            distance = simulator.route_distance(order["canteen"], order["destination"])
+            now_ts = time.time()
+            order.update(
+                status=OrderStatus.PREPARING_AWAITING_RIDER.value,
+                otp=otp,
+                rider_id=rider_id,
+                rider_name=dispatcher.riders[rider_id].name,
+                rider_status="RIDER_REQUESTED",
+                rider_accepted=False,
+                rider_requested_at=now_ts,
+                batch_id=batch_id,
+                batch_size=len(order_ids),
+                batched_with=[other for other in order_ids if other != oid],
+                road_distance_m=int(round(distance)),
+                travel_eta_sec=300,
+                updated_at=now_iso(),
+            )
+            dispatcher.emit_event(
+                "RiderAssigned",
+                f"Assigned {dispatcher.riders[rider_id].name} ({rider_id}) to #{oid}"
+                + (f" [BATCHED {len(order_ids)} orders]" if len(order_ids) > 1 else ""),
+                order_id=oid,
+                rider_id=rider_id,
+            )
+            assigned_orders.append(order)
+    return assigned_orders
+
+
 def _dispatch_paid_order(order: dict[str, Any], *, fast_demo: bool = False) -> None:
     if not simulator:
         raise HTTPException(503, "Rider dispatch is starting; try again shortly")
-    otp = new_delivery_otp()
-    try:
-        rider_id = simulator.request_rider(order)
-    except ValueError as exc:
-        raise HTTPException(409, str(exc)) from exc
-    distance = simulator.route_distance(order["canteen"], order["destination"])
-    requested_at = time.time()
+    now_ts = time.time()
     prep_duration_sec = order["prep_duration_sec"]
     prep_minutes = order["prep_minutes"]
     if fast_demo:
@@ -423,22 +529,29 @@ def _dispatch_paid_order(order: dict[str, Any], *, fast_demo: bool = False) -> N
         prep_duration_sec = demo_sec
         prep_minutes = max(1, math.ceil(demo_sec / 60))
     order.update(
-        status=OrderStatus.PREPARING_AWAITING_RIDER.value,
-        otp=otp,
-        rider_id=rider_id,
-        rider_name=simulator.riders[rider_id]["name"],
-        rider_status="RIDER_REQUESTED",
-        rider_accepted=False,
-        rider_requested_at=requested_at,
         prep_minutes=prep_minutes,
         prep_duration_sec=prep_duration_sec,
-        prep_started_at=requested_at,
-        prep_remaining_sec=prep_duration_sec,
-        road_distance_m=int(round(distance)),
-        travel_eta_sec=300,
-        total_eta_min=math.ceil((prep_duration_sec + 300) / 60),
+        prep_started_at=order.get("prep_started_at") or now_ts,
+        prep_remaining_sec=0 if order.get("ready_for_pickup") else prep_duration_sec,
         updated_at=now_iso(),
     )
+    jit = compute_jit_status(order, dispatcher.riders, now=now_ts)
+    order["jit_state"] = jit["jit_badge"]
+    order["jit_hold_min"] = jit["jit_hold_min"]
+    order["estimated_delivery_min"] = jit["estimated_delivery_min"]
+
+    if jit["ready_for_dispatch"]:
+        assigned = _assign_orders_with_bipartite([order])
+        if not assigned:
+            raise HTTPException(409, "All campus riders are currently unavailable or at max capacity")
+    else:
+        order.update(status=OrderStatus.PREPARING.value)
+        dispatcher.emit_event(
+            "PrepStarted",
+            f"Kitchen prep started for #{order['id']} ({prep_minutes}m) at {order['canteen']}",
+            order_id=order["id"],
+        )
+        dispatcher.record_jit_if_held(order["id"], jit)
 
 
 @app.post("/api/orders/{order_id}/accept")
@@ -446,16 +559,46 @@ async def accept_order(order_id: str, body: AcceptOrderRequest = AcceptOrderRequ
     order = await allowed_order(order_id, account, (Role.CANTEEN, Role.ADMIN), canteen_action=True)
     if order["status"] != OrderStatus.PLACED.value:
         raise HTTPException(409, "Only placed orders can be accepted")
+    now_ts = time.time()
     order.update(
         prep_minutes=body.prep_minutes,
         prep_duration_sec=body.prep_minutes * 60,
         prep_remaining_sec=body.prep_minutes * 60,
+        prep_started_at=now_ts,
         updated_at=now_iso(),
+    )
+    dispatcher.emit_event(
+        "PrepStarted",
+        f"Canteen accepted #{order['id']} with {body.prep_minutes}m prep",
+        order_id=order["id"],
     )
     if order["payment_status"] == "PAID":
         _dispatch_paid_order(order)
     else:
         order.update(status=OrderStatus.AVAILABLE_PENDING_PAYMENT.value)
+    await persist_order(order)
+    await broadcast()
+    return order_view(order, account)
+
+
+@app.post("/api/orders/{order_id}/ready")
+async def ready_order(order_id: str, account: Account = Depends(require_role(Role.CANTEEN, Role.ADMIN))) -> dict[str, Any]:
+    order = await allowed_order(order_id, account, (Role.CANTEEN, Role.ADMIN), canteen_action=True)
+    if order["status"] in (OrderStatus.DELIVERED.value, OrderStatus.CANCELLED.value, OrderStatus.OUT_FOR_DELIVERY.value, OrderStatus.ARRIVED_AT_HOSTEL.value):
+        raise HTTPException(409, "Order is already beyond kitchen preparation")
+    order.update(
+        ready_for_pickup=True,
+        prep_remaining_sec=0,
+        prep_duration_sec=0,
+        updated_at=now_iso(),
+    )
+    if order["status"] in (OrderStatus.PLACED.value, OrderStatus.AVAILABLE_PENDING_PAYMENT.value):
+        order.update(status=OrderStatus.PREPARING.value if order["payment_status"] == "PAID" else OrderStatus.AVAILABLE_PENDING_PAYMENT.value)
+    dispatcher.emit_event(
+        "PrepStarted",
+        f"Order #{order['id']} marked Ready for Pickup at {order['canteen']} (JIT Hold cleared)",
+        order_id=order["id"],
+    )
     await persist_order(order)
     await broadcast()
     return order_view(order, account)
@@ -840,11 +983,275 @@ async def verify_otp(order_id: str, body: VerifyOtpRequest, account: Account = D
     if not secrets.compare_digest(order["otp"] or "", body.otp):
         raise HTTPException(400, "Invalid OTP. Ask the student for their 4-digit delivery code.")
     order.update(status=OrderStatus.DELIVERED.value, updated_at=now_iso())
+    rid = order.get("rider_id") or account.rider_id or "RIDER-01"
     if simulator:
-        simulator.release(account.rider_id or "RIDER-01")
+        simulator.release(rid, order["id"])
+    dispatcher.complete_order_for_rider(rid, order["id"], order["destination"])
     await persist_order(order)
     await broadcast()
     return order_view(order, account)
+
+
+@app.get("/api/dispatch/utilization")
+async def dispatch_utilization(_: Account = Depends(current_account)) -> dict[str, Any]:
+    return compute_fleet_utilization(orders, dispatcher.riders)
+
+
+@app.get("/api/dispatch/state")
+async def dispatch_state(_: Account = Depends(current_account)) -> dict[str, Any]:
+    refresh_order_metrics()
+    now = time.time()
+    jit_by_order = {
+        oid: compute_jit_status(order, dispatcher.riders, now=now)
+        for oid, order in orders.items()
+        if order["status"] not in (OrderStatus.DELIVERED.value, OrderStatus.CANCELLED.value)
+    }
+    return {
+        "riders": [
+            {
+                "id": r.id,
+                "name": r.name,
+                "coord": list(r.coord),
+                "active_orders": list(r.active_orders),
+                "completed_deliveries_today": r.completed_deliveries_today,
+                "available": r.available,
+                "unavailable_reason": r.unavailable_reason,
+            }
+            for r in dispatcher.riders.values()
+        ],
+        "weights": {
+            "w1_first_mile": dispatcher.weights.w1_first_mile,
+            "w2_active_load": dispatcher.weights.w2_active_load,
+            "w3_fatigue": dispatcher.weights.w3_fatigue,
+            "w4_wait_time": dispatcher.weights.w4_wait_time,
+        },
+        "distance_matrix": build_distance_matrix(),
+        "orders_jit": jit_by_order,
+        "cost_matrix": dispatcher.last_cost_matrix,
+        "utilization": compute_fleet_utilization(orders, dispatcher.riders),
+        "event_log": dispatcher.event_log,
+    }
+
+
+@app.post("/api/dispatch/auto-assign")
+async def dispatch_auto_assign(
+    body: AutoAssignRequest = AutoAssignRequest(),
+    _: Account = Depends(require_role(Role.ADMIN)),
+) -> dict[str, Any]:
+    now = time.time()
+    candidates: list[dict[str, Any]] = []
+    for order in orders.values():
+        if order.get("rider_id"):
+            continue
+        if order.get("payment_status") != "PAID":
+            continue
+        if order["status"] not in (OrderStatus.PLACED.value, OrderStatus.PREPARING.value, OrderStatus.PREPARING_AWAITING_RIDER.value):
+            continue
+        jit = compute_jit_status(order, dispatcher.riders, now=now)
+        if body.force_jit or jit["ready_for_dispatch"]:
+            candidates.append(order)
+
+    assigned = _assign_orders_with_bipartite(candidates)
+    for item in assigned:
+        await persist_order(item)
+    await broadcast()
+    return {
+        "assigned_count": len(assigned),
+        "assigned_order_ids": [item["id"] for item in assigned],
+        "cost_matrix": dispatcher.last_cost_matrix,
+        "utilization": compute_fleet_utilization(orders, dispatcher.riders),
+    }
+
+
+@app.post("/api/dispatch/manual-assign")
+async def dispatch_manual_assign(
+    body: ManualAssignRequest,
+    account: Account = Depends(require_role(Role.ADMIN)),
+) -> dict[str, Any]:
+    order = await allowed_order(body.order_id, account, (Role.ADMIN,))
+    rider = dispatcher.riders.get(body.rider_id)
+    if not rider or not rider.available:
+        raise HTTPException(409, f"Rider {body.rider_id} is unavailable")
+    if len(rider.active_orders) >= 2:
+        raise HTTPException(409, f"{rider.name} is already carrying the max batch of 2 orders")
+    if order.get("rider_id") and order["rider_id"] != body.rider_id:
+        if simulator:
+            simulator.release(order["rider_id"], order["id"])
+        dispatcher.release_order_from_rider(order["rider_id"], order["id"])
+
+    if simulator:
+        if hasattr(simulator, "assign_specific_rider"):
+            simulator.assign_specific_rider(body.rider_id, order)
+        else:
+            simulator.request_rider(order)
+    dispatcher.sync_rider_from_order_assignment(body.rider_id, order["id"])
+    otp = order.get("otp") or new_delivery_otp()
+    distance = simulator.route_distance(order["canteen"], order["destination"]) if simulator else 350.0
+    order.update(
+        status=OrderStatus.PREPARING_AWAITING_RIDER.value,
+        otp=otp,
+        rider_id=body.rider_id,
+        rider_name=rider.name,
+        rider_status="RIDER_REQUESTED",
+        rider_accepted=False,
+        rider_requested_at=time.time(),
+        road_distance_m=int(round(distance)),
+        updated_at=now_iso(),
+    )
+    dispatcher.emit_event(
+        "RiderAssigned",
+        f"Admin manually assigned {rider.name} ({rider.id}) to #{order['id']}",
+        order_id=order["id"],
+        rider_id=rider.id,
+    )
+    await persist_order(order)
+    await broadcast()
+    return order_view(order, account)
+
+
+@app.post("/api/dispatch/riders/{rider_id}/restore")
+async def dispatch_restore_rider(rider_id: str, _: Account = Depends(require_role(Role.ADMIN))) -> dict[str, str]:
+    if rider_id not in dispatcher.riders:
+        raise HTTPException(404, "Rider not found")
+    dispatcher.restore_rider(rider_id)
+    dispatcher.emit_event("RiderAssigned", f"{dispatcher.riders[rider_id].name} ({rider_id}) restored to active fleet", rider_id=rider_id)
+    await broadcast()
+    return {"status": "restored", "rider_id": rider_id}
+
+
+@app.post("/api/orders/{order_id}/simulate-drop")
+async def simulate_rider_drop(
+    order_id: str,
+    body: SimulateDropRequest = SimulateDropRequest(),
+    account: Account = Depends(require_role(Role.ADMIN, Role.RIDER)),
+) -> dict[str, Any]:
+    order = await allowed_order(order_id, account, (Role.ADMIN, Role.RIDER))
+    dropped_rider_id = order.get("rider_id")
+    if not dropped_rider_id:
+        raise HTTPException(409, "Order does not currently have an assigned rider")
+    if order["status"] in (OrderStatus.DELIVERED.value, OrderStatus.CANCELLED.value):
+        raise HTTPException(409, "Completed or cancelled orders cannot be reassigned")
+
+    affected_ids = dispatcher.drop_rider(dropped_rider_id, reason=body.reason)
+    if order_id not in affected_ids:
+        affected_ids.append(order_id)
+    if simulator:
+        simulator.release(dropped_rider_id)
+
+    released_orders: list[dict[str, Any]] = []
+    for oid in affected_ids:
+        target = orders.get(oid)
+        if not target or target["status"] in (OrderStatus.DELIVERED.value, OrderStatus.CANCELLED.value):
+            continue
+        target.update(
+            status=OrderStatus.PREPARING.value,
+            rider_id=None,
+            rider_name=None,
+            rider_status=None,
+            rider_accepted=False,
+            rider_requested_at=None,
+            batch_id=None,
+            batch_size=1,
+            batched_with=[],
+            ready_for_pickup=True,
+            prep_remaining_sec=0,
+            updated_at=now_iso(),
+        )
+        released_orders.append(target)
+
+    reassigned = _assign_orders_with_bipartite(released_orders)
+    remaining_unassigned = [o for o in released_orders if o["id"] not in {r["id"] for r in reassigned}]
+    if remaining_unassigned:
+        reassigned.extend(_assign_orders_with_bipartite(remaining_unassigned, allow_batching=False))
+    for item in released_orders:
+        if item["id"] in {r["id"] for r in reassigned}:
+            dispatcher.emit_event(
+                "CompensatingReassign",
+                f"SAGA compensated #{item['id']}: dropped {dropped_rider_id} -> reassigned to {item['rider_name']} ({item['rider_id']})",
+                order_id=item["id"],
+                rider_id=item["rider_id"],
+            )
+        await persist_order(item)
+    await broadcast()
+    return {
+        "dropped_rider_id": dropped_rider_id,
+        "released_order_ids": [o["id"] for o in released_orders],
+        "reassigned_order_ids": [o["id"] for o in reassigned],
+        "cost_matrix": dispatcher.last_cost_matrix,
+        "order": order_view(order, account),
+    }
+
+
+@app.post("/api/dispatch/simulate-burst")
+async def dispatch_simulate_burst(_: Account = Depends(require_role(Role.ADMIN))) -> dict[str, Any]:
+    """Spawn 3 simultaneous paid+ready orders (including 2 batch-compatible orders) across seeded students."""
+    burst_specs = [
+        ("CB.SC.U4AIE2410001", "MBA Canteen", "Ganga Gate", 3),
+        ("CB.SC.U4CSE2410002", "MBA Canteen", "Yagnavalkya Gate", 9),
+        ("CB.SC.U4ECE2410003", "IT Canteen", "Amritam Gate", 5),
+    ]
+    catalog = {item["id"]: item for item in menu}
+    created_ids: list[str] = []
+    now_ts = time.time()
+    for idx, (student_cred, canteen_name, dest, item_id) in enumerate(burst_specs):
+        # Skip if that seeded student already has an active order.
+        if any(o["student"] == student_cred and o["status"] not in (OrderStatus.DELIVERED.value, OrderStatus.CANCELLED.value) for o in orders.values()):
+            student_cred = f"CB.SC.U4BURST{secrets.token_hex(2).upper()}"
+        item = catalog[item_id]
+        oid = str(uuid4())[:8].upper()
+        ts = now_iso()
+        order = {
+            "id": oid,
+            "student": student_cred,
+            "canteen": canteen_name,
+            "destination": dest,
+            "items": [{"item_id": item["id"], "name": item["name"], "quantity": 1, "unit_price": item["price"], "vegetarian": item["vegetarian"]}],
+            "total": item["price"] + 25,
+            "status": OrderStatus.PREPARING.value,
+            "cancel_reason": None,
+            "payment_status": "PAID",
+            "paid_to": canteen_name,
+            "payment_gateway": "razorpay_sandbox",
+            "payment_method": "upi",
+            "payment_app": "Google Pay",
+            "payment_id": f"pay_sbx_{secrets.token_hex(5)}",
+            "payment_utr": None,
+            "payment_note": None,
+            "gateway_order_id": f"order_sbx_{oid}",
+            "upi_id": None,
+            "payment_mode": "sandbox",
+            "otp": None,
+            "rider_id": None,
+            "rider_name": None,
+            "rider_status": None,
+            "rider_accepted": False,
+            "rider_requested_at": None,
+            "prep_minutes": MENU_PREP_MINUTES.get(item_id, 4),
+            "prep_duration_sec": 0,
+            "prep_remaining_sec": 0,
+            "prep_started_at": now_ts - (60 * (idx + 1)),
+            "ready_for_pickup": True,
+            "auto_dispatch_eligible": False,
+            "batch_id": None,
+            "batch_size": 1,
+            "batched_with": [],
+            "delivery_slot": None,
+            "jit_state": "Ready for Dispatch",
+            "jit_hold_min": 0.0,
+            "estimated_delivery_min": 0.0,
+            "travel_eta_sec": 0,
+            "total_eta_min": 0,
+            "remaining_meters": 0,
+            "pickup_remaining_meters": 0,
+            "road_distance_m": 0,
+            "created_at": ts,
+            "updated_at": ts,
+        }
+        orders[oid] = order
+        created_ids.append(oid)
+        dispatcher.emit_event("OrderCreated", f"Peak burst order #{oid} ready ({canteen_name} -> {dest})", order_id=oid)
+    await broadcast()
+    return {"created_order_ids": created_ids, "utilization": compute_fleet_utilization(orders, dispatcher.riders)}
 
 
 @app.websocket("/ws/live")

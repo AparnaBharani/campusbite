@@ -72,11 +72,25 @@ class CreateOrderRequest(BaseModel):
     canteen: str
     items: list[OrderItemInput] = Field(min_length=1, max_length=20)
     destination: str
+    delivery_slot: str | None = Field(default=None, max_length=40)
 
     @field_validator("canteen", "destination")
     @classmethod
     def strip_text(cls, value: str) -> str:
         return value.strip()
+
+
+class AutoAssignRequest(BaseModel):
+    force_jit: bool = False
+
+
+class ManualAssignRequest(BaseModel):
+    order_id: str = Field(min_length=2, max_length=40)
+    rider_id: str = Field(min_length=2, max_length=40)
+
+
+class SimulateDropRequest(BaseModel):
+    reason: str = Field(default="Rider breakdown / cancellation", min_length=2, max_length=120)
 
 
 class CancelOrderRequest(BaseModel):
@@ -209,6 +223,14 @@ class Order(BaseModel):
     prep_duration_sec: int = 360
     prep_remaining_sec: int = 0
     prep_started_at: float | None = None
+    ready_for_pickup: bool = False
+    batch_id: str | None = None
+    batch_size: int = 1
+    batched_with: list[str] = []
+    delivery_slot: str | None = None
+    jit_state: str | None = None
+    jit_hold_min: float = 0.0
+    estimated_delivery_min: float = 0.0
     travel_eta_sec: int = 0
     total_eta_min: int = 0
     remaining_meters: int = 0

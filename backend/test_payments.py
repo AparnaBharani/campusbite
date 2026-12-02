@@ -43,13 +43,14 @@ class FakeSimulator:
     def snapshot(self) -> dict:
         return {"type": "live", "riders": [], "routes": []}
 
-    def release(self, rider_id: str) -> None:
+    def release(self, rider_id: str, order_id: str | None = None) -> None:
         pass
 
 
 class PaymentFlowTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         main.orders.clear()
+        main.dispatcher.reset_for_tests()
         main.simulator = FakeSimulator()
 
     def test_config_modes_and_signatures(self) -> None:
@@ -107,6 +108,7 @@ class PaymentFlowTests(unittest.IsolatedAsyncioTestCase):
             )
             order_id = order["id"]
             await main.accept_order(order_id, AcceptOrderRequest(prep_minutes=6), account=canteen)
+            await main.ready_order(order_id, account=canteen)
 
             session = await main.create_order_payment(order_id, account=student)
             self.assertEqual(session["mode"], "sandbox")
@@ -304,6 +306,7 @@ class PaymentFlowTests(unittest.IsolatedAsyncioTestCase):
                 ),
                 account=student,
             )
+            await main.ready_order(oid, account=canteen)
             approved = await main.confirm_order_utr(
                 oid,
                 ConfirmUtrRequest(approved=True, prep_minutes=6),

@@ -13,13 +13,6 @@ RIDER_SEEDS = [
     ("RIDER-03", "Karthik", 76.9021, 10.9021),
     ("RIDER-04", "Deepak", 76.9012, 10.9043),
     ("RIDER-05", "Vikram", 76.9001, 10.9032),
-    ("RIDER-06", "Suresh", 76.9018, 10.9024),
-    ("RIDER-07", "Pranav", 76.8988, 10.9029),
-    ("RIDER-08", "Nithin", 76.9031, 10.9016),
-    ("RIDER-09", "Manoj", 76.9009, 10.9041),
-    ("RIDER-10", "Sanjay", 76.8996, 10.9017),
-    ("RIDER-11", "Harish", 76.9025, 10.9035),
-    ("RIDER-12", "Kiran", 76.9014, 10.9019),
 ]
 SIMULATION_SPEED_MULTIPLIER = 1.5
 
@@ -52,7 +45,7 @@ class GpsSimulator:
             patrol_target = graph_nodes[(index*17+43) % len(graph_nodes)] if graph_nodes else nearest
             route = self._node_path(nearest, patrol_target) if nearest is not None and patrol_target is not None else [start]
             self.riders[rider_id] = {"id": rider_id, "name": name, "status": "AVAILABLE", "position": start,
-                                     "bearing": 0.0, "speed_kmh": 18.0, "order_id": None,
+                                     "bearing": 0.0, "speed_kmh": 18.0, "order_id": None, "order_ids": [],
                                      "route": route, "purpose": "PATROL", "progress_m": 0.0, "route_index": 0,
                                      "patrol_index": (index*17+43) % max(1, len(graph_nodes)), "order": None}
 
@@ -74,22 +67,37 @@ class GpsSimulator:
         points = self.path(start, end)
         return sum(_segment_length(a, b) for a, b in zip(points, points[1:]))
 
+    def assign_specific_rider(self, rider_id: str, order: dict[str, Any]) -> str:
+        rider = self.riders.get(rider_id)
+        if not rider:
+            raise ValueError(f"Unknown rider {rider_id}")
+        order_ids = rider.setdefault("order_ids", [])
+        if order["id"] not in order_ids:
+            order_ids.append(order["id"])
+        rider["order_id"] = order_ids[0]
+        rider["purpose"] = "ORDER"
+        rider["order"] = order
+        if rider["status"] == "AVAILABLE":
+            rider["status"] = "RIDER_REQUESTED"
+            rider["route"] = self.path(order["canteen"], order["destination"])
+            rider["route_index"] = 0
+            rider["progress_m"] = 0.0
+        return rider["id"]
+
     def request_rider(self, order: dict[str, Any]) -> str:
-        # Prefer RIDER-01 (Ravi) when available, then spill over across the 12-rider fleet.
+        # Prefer idle riders among the 5-rider fleet, then allow batching up to 2.
         rider = next(
-            (candidate for candidate in self.riders.values() if not candidate["order_id"]),
+            (candidate for candidate in self.riders.values() if not candidate.get("order_ids")),
             None,
         )
         if not rider:
-            raise ValueError("All campus riders are currently busy on deliveries; please retry shortly")
-        rider["status"] = "RIDER_REQUESTED"
-        rider["order_id"] = order["id"]
-        rider["purpose"] = "ORDER"
-        rider["order"] = order
-        rider["route"] = self.path(order["canteen"], order["destination"])
-        rider["route_index"] = 0
-        rider["progress_m"] = 0.0
-        return rider["id"]
+            rider = next(
+                (candidate for candidate in self.riders.values() if len(candidate.get("order_ids", [])) < 2),
+                None,
+            )
+        if not rider:
+            raise ValueError("All campus riders are currently at full batch capacity; please retry shortly")
+        return self.assign_specific_rider(rider["id"], order)
 
     def sync_active_orders(self, active_orders: dict[str, dict[str, Any]]) -> None:
         """Rebind riders on startup from persisted active PostgreSQL orders."""
@@ -99,6 +107,9 @@ class GpsSimulator:
                 continue
             rider = self.riders[rider_id]
             rider["order_id"] = order["id"]
+            order_ids = rider.setdefault("order_ids", [])
+            if order["id"] not in order_ids:
+                order_ids.append(order["id"])
             rider["purpose"] = "ORDER"
             rider["order"] = order
             if order["status"] == "OUT_FOR_DELIVERY":
@@ -142,8 +153,18 @@ class GpsSimulator:
         remaining += sum(_segment_length(a, b) for a, b in zip(route[rider["route_index"]+1:], route[rider["route_index"]+2:]))
         return remaining
 
-    def release(self, rider_id: str) -> None:
-        rider = self.riders[rider_id]
+    def release(self, rider_id: str, order_id: str | None = None) -> None:
+        rider = self.riders.get(rider_id)
+        if not rider:
+            return
+        order_ids = rider.setdefault("order_ids", [])
+        if order_id and order_id in order_ids:
+            order_ids.remove(order_id)
+        elif not order_id:
+            order_ids.clear()
+        if order_ids:
+            rider["order_id"] = order_ids[0]
+            return
         rider["order_id"] = None
         rider["purpose"] = "PATROL"
         rider["status"] = "AVAILABLE"

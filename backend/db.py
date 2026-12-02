@@ -19,16 +19,16 @@ MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
 DEFAULT_SEED_USERS = 1200
 
 DEFAULT_MENU = [
-    {"id": 3, "name": "Paneer Roll", "canteen": "MBA Canteen", "price": 70, "category": "Rolls", "vegetarian": True, "rating": 4.6, "available": True},
-    {"id": 4, "name": "Veg Sandwich", "canteen": "Main Canteen", "price": 45, "category": "Snacks", "vegetarian": True, "rating": 4.4, "available": True},
-    {"id": 5, "name": "Masala Dosa", "canteen": "IT Canteen", "price": 45, "category": "Meals", "vegetarian": True, "rating": 4.5, "available": True},
-    {"id": 6, "name": "Masala Dosa", "canteen": "MBA Canteen", "price": 40, "category": "Meals", "vegetarian": True, "rating": 4.7, "available": True},
-    {"id": 7, "name": "Fried Rice", "canteen": "Main Canteen", "price": 85, "category": "Meals", "vegetarian": True, "rating": 4.3, "available": True},
-    {"id": 8, "name": "Veg Fried Rice", "canteen": "IT Canteen", "price": 90, "category": "Meals", "vegetarian": True, "rating": 4.5, "available": True},
-    {"id": 9, "name": "Samosa", "canteen": "MBA Canteen", "price": 20, "category": "Snacks", "vegetarian": True, "rating": 4.8, "available": True},
-    {"id": 10, "name": "Lime Juice", "canteen": "Main Canteen", "price": 30, "category": "Drinks", "vegetarian": True, "rating": 4.6, "available": True},
-    {"id": 11, "name": "Paneer Roll", "canteen": "Main Canteen", "price": 75, "category": "Rolls", "vegetarian": True, "rating": 4.4, "available": True},
-    {"id": 12, "name": "Tea", "canteen": "IT Canteen", "price": 15, "category": "Drinks", "vegetarian": True, "rating": 4.7, "available": True},
+    {"id": 3, "name": "Paneer Roll", "canteen": "MBA Canteen", "price": 70, "category": "Rolls", "vegetarian": True, "rating": 4.6, "available": True, "prep_minutes": 5},
+    {"id": 4, "name": "Veg Sandwich", "canteen": "Main Canteen", "price": 45, "category": "Snacks", "vegetarian": True, "rating": 4.4, "available": True, "prep_minutes": 4},
+    {"id": 5, "name": "Masala Dosa", "canteen": "IT Canteen", "price": 45, "category": "Meals", "vegetarian": True, "rating": 4.5, "available": True, "prep_minutes": 6},
+    {"id": 6, "name": "Masala Dosa", "canteen": "MBA Canteen", "price": 40, "category": "Meals", "vegetarian": True, "rating": 4.7, "available": True, "prep_minutes": 6},
+    {"id": 7, "name": "Fried Rice", "canteen": "Main Canteen", "price": 85, "category": "Meals", "vegetarian": True, "rating": 4.3, "available": True, "prep_minutes": 7},
+    {"id": 8, "name": "Veg Fried Rice", "canteen": "IT Canteen", "price": 90, "category": "Meals", "vegetarian": True, "rating": 4.5, "available": True, "prep_minutes": 7},
+    {"id": 9, "name": "Samosa", "canteen": "MBA Canteen", "price": 20, "category": "Snacks", "vegetarian": True, "rating": 4.8, "available": True, "prep_minutes": 3},
+    {"id": 10, "name": "Lime Juice", "canteen": "Main Canteen", "price": 30, "category": "Drinks", "vegetarian": True, "rating": 4.6, "available": True, "prep_minutes": 2},
+    {"id": 11, "name": "Paneer Roll", "canteen": "Main Canteen", "price": 75, "category": "Rolls", "vegetarian": True, "rating": 4.4, "available": True, "prep_minutes": 5},
+    {"id": 12, "name": "Tea", "canteen": "IT Canteen", "price": 15, "category": "Drinks", "vegetarian": True, "rating": 4.7, "available": True, "prep_minutes": 2},
 ]
 
 DEFAULT_RIDERS = [

@@ -45,6 +45,14 @@ def _serialize_order_row(row: dict[str, Any], items: list[dict[str, Any]]) -> di
         "prep_duration_sec": row.get("prep_duration_sec", 360),
         "prep_remaining_sec": 0,
         "prep_started_at": row.get("prep_started_at"),
+        "ready_for_pickup": False,
+        "batch_id": None,
+        "batch_size": 1,
+        "batched_with": [],
+        "delivery_slot": None,
+        "jit_state": None,
+        "jit_hold_min": 0.0,
+        "estimated_delivery_min": 0.0,
         "travel_eta_sec": 0,
         "total_eta_min": 0,
         "remaining_meters": 0,
@@ -58,11 +66,12 @@ def _serialize_order_row(row: dict[str, Any], items: list[dict[str, Any]]) -> di
 def db_load_menu() -> list[dict[str, Any]]:
     if not is_db_enabled():
         return [dict(item) for item in DEFAULT_MENU]
+    prep_by_id = {item["id"]: item["prep_minutes"] for item in DEFAULT_MENU}
     with get_conn() as conn:
         rows = conn.execute(
             "SELECT id, name, canteen, price, category, vegetarian, rating::float AS rating, available FROM menu_items ORDER BY id"
         ).fetchall()
-    return [dict(row) for row in rows]
+    return [{**dict(row), "prep_minutes": prep_by_id.get(row["id"], 4)} for row in rows]
 
 
 def db_load_active_orders() -> dict[str, dict[str, Any]]:
