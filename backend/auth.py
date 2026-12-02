@@ -1,14 +1,21 @@
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
+import json
+import os
 import secrets
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import Depends, Header, HTTPException, status
 
-from db import CORE_ACCOUNTS, get_conn, hash_password, hash_session_token, is_db_enabled, run_db, verify_password
+from db import CORE_ACCOUNTS, _SESSION_SECRET, get_conn, hash_password, hash_session_token, is_db_enabled, run_db, verify_password
 from models import Role
+from payments import load_local_env
 
 
 @dataclass(frozen=True)
@@ -78,6 +85,63 @@ ACCOUNTS: dict[str, Account] = {
 }
 _MEM_USERS: dict[str, dict[str, Any]] = _build_memory_accounts(1200)
 SESSIONS: dict[str, Account] = {}
+_TOKEN_TTL_SEC = 7 * 24 * 3600
+
+
+def _token_signing_key() -> bytes:
+    local_env = load_local_env()
+    explicit = os.environ.get("SESSION_SECRET", "").strip() or local_env.get("SESSION_SECRET", "").strip()
+    if explicit:
+        return explicit.encode("utf-8")
+    if os.environ.get("VERCEL"):
+        # Serverless fallback key shared across all containers in the same Vercel project.
+        project_scope = os.environ.get("VERCEL_PROJECT_ID", "").strip() or os.environ.get("VERCEL_URL", "campus-connect")
+        return hashlib.sha256(f"campus-connect-vercel:{project_scope}".encode("utf-8")).digest()
+    return _SESSION_SECRET.encode("utf-8")
+
+
+def _sign_account_token(account: Account) -> str:
+    payload = {
+        "credential": account.credential,
+        "role": account.role.value,
+        "name": account.name,
+        "canteens": list(account.canteens),
+        "rider_id": account.rider_id,
+        "email": account.email,
+        "exp": int(time.time()) + _TOKEN_TTL_SEC,
+        "nonce": secrets.token_hex(8),
+    }
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    b64 = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    sig = hmac.new(_token_signing_key(), b64.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"cc1.{b64}.{sig}"
+
+
+def _verify_account_token(token: str) -> Account | None:
+    if not token.startswith("cc1."):
+        return None
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    _, b64, provided_sig = parts
+    expected_sig = hmac.new(_token_signing_key(), b64.encode("ascii"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(provided_sig, expected_sig):
+        return None
+    try:
+        padded = b64 + ("=" * ((4 - len(b64) % 4) % 4))
+        data = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        if int(data.get("exp", 0)) < int(time.time()):
+            return None
+        return Account(
+            credential=str(data["credential"]),
+            role=Role(data["role"]),
+            name=str(data["name"]),
+            canteens=tuple(data.get("canteens") or ()),
+            rider_id=data.get("rider_id"),
+            email=data.get("email"),
+        )
+    except Exception:
+        return None
 
 
 def _row_to_account(row: dict[str, Any]) -> Account:
@@ -128,8 +192,8 @@ def _mem_login(credential: str, password: str | None) -> tuple[str, Account]:
     if row["password_hash"]:
         if not password or not verify_password(password, row["password_hash"]):
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid password for this account")
-    token = secrets.token_urlsafe(32)
     account = _row_to_account(row)
+    token = _sign_account_token(account)
     SESSIONS[token] = account
     return token, account
 
@@ -194,7 +258,7 @@ def _mem_register_student(credential: str, name: str, email: str, password: str)
     _MEM_USERS[cred_clean.lower()] = row
     account = _row_to_account(row)
     ACCOUNTS[cred_clean] = account
-    token = secrets.token_urlsafe(32)
+    token = _sign_account_token(account)
     SESSIONS[token] = account
     return token, account
 
@@ -222,13 +286,27 @@ def resolve_session_sync(token: str) -> Account | None:
                 (token_hash,),
             ).fetchone()
         return _row_to_account(row) if row else None
-    return SESSIONS.get(token)
+    cached = SESSIONS.get(token)
+    if cached:
+        return cached
+    verified = _verify_account_token(token)
+    if verified:
+        SESSIONS[token] = verified
+    return verified
 
 
 async def resolve_session(token: str) -> Account | None:
+    if not token:
+        return None
     if is_db_enabled():
         return await run_db(resolve_session_sync, token)
-    return SESSIONS.get(token)
+    cached = SESSIONS.get(token)
+    if cached:
+        return cached
+    verified = _verify_account_token(token)
+    if verified:
+        SESSIONS[token] = verified
+    return verified
 
 
 async def current_account(authorization: str | None = Header(default=None)) -> Account:

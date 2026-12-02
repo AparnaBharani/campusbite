@@ -37,6 +37,14 @@ export default function App() {
 
   useEffect(() => { if (snapshot?.orders) setOrders(snapshot.orders); }, [snapshot]);
 
+  useEffect(() => {
+    if (!session || connected) return;
+    const timer = window.setInterval(() => {
+      void getOrders(session.token).then((next) => setOrders(next)).catch(() => { /* Keep UI responsive if transient network error occurs. */ });
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [session, connected]);
+
   if (!session) return <><LoginGate onLogin={saveSession} />{pageError && <div className="fixed bottom-4 left-1/2 -translate-x-1/2 rounded-xl bg-red-700 px-4 py-2 text-xs font-bold text-white">{pageError}</div>}</>;
   return <div className="min-h-screen bg-[#fafafa]">
     <header className="sticky top-0 z-30 border-b border-slate-100 bg-white/95 shadow-[0_5px_24px_rgba(32,33,36,.05)] backdrop-blur">

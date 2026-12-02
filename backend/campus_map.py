@@ -174,6 +174,12 @@ class CampusMap:
                 return
         except Exception as exc:
             log.warning("Campus cache could not be loaded; refreshing it: %s", exc)
+        if os.environ.get("VERCEL"):
+            self.graph, self.roads, self.buildings = _fallback()
+            self._write_cache()
+            log.info("Loaded instant offline Ettimadai campus model for Vercel runtime")
+            self._snap_landmarks()
+            return
         try:
             self.graph, self.roads, self.buildings = _from_osm()
             self._write_cache()
