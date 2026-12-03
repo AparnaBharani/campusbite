@@ -249,3 +249,32 @@ class RiderState(BaseModel):
     speed_kmh: float
     order_id: str | None = None
     route: list[list[float]] = []
+
+
+class CreateMenuItemRequest(BaseModel):
+    canteen: str = Field(min_length=2, max_length=60)
+    name: str = Field(min_length=2, max_length=80)
+    price: int = Field(ge=1, le=5000)
+    category: str = Field(default="Snacks", min_length=2, max_length=40)
+    vegetarian: bool = True
+    prep_minutes: int = Field(default=5, ge=1, le=30)
+    available: bool = True
+
+    @field_validator("canteen", "name", "category")
+    @classmethod
+    def clean_text(cls, value: str) -> str:
+        return value.strip()
+
+
+class UpdateMenuItemRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=2, max_length=80)
+    price: int | None = Field(default=None, ge=1, le=5000)
+    category: str | None = Field(default=None, min_length=2, max_length=40)
+    vegetarian: bool | None = None
+    prep_minutes: int | None = Field(default=None, ge=1, le=30)
+    available: bool | None = None
+
+
+class BulkMenuAvailabilityRequest(BaseModel):
+    canteen: str = Field(min_length=2, max_length=60)
+    available: bool

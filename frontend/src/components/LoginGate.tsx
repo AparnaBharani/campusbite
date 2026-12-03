@@ -5,9 +5,11 @@ import type { Session } from '../types';
 interface Props { onLogin: (session: Session) => void }
 const accounts = [
   { label: 'Student', credential: 'CB.SC.U4AIE24220', note: 'Campus food storefront' },
-  { label: 'Canteen Partner', credential: 'MC', note: 'Accept orders & manage prep' },
+  { label: 'Main Canteen (MC)', credential: 'MC', note: 'Main & IT menus + orders' },
+  { label: 'IT Canteen (IT)', credential: 'IT', note: 'IT Canteen partner hub' },
+  { label: 'MBA Canteen (MBA)', credential: 'MBA', note: 'MBA Canteen partner hub' },
   { label: 'Campus Rider', credential: 'Ravi', note: 'Rider-01 delivery queue' },
-  { label: 'Admin Ops', credential: 'Admin1', note: 'Campus fleet & DB stats' },
+  { label: 'Admin Ops', credential: 'Admin1', note: 'Fleet, load balance & DB' },
 ];
 
 export default function LoginGate({ onLogin }: Props) {

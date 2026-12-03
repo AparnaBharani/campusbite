@@ -145,5 +145,5 @@ export interface VerifyPaymentPayload {
 }
 export interface Rider { id: string; name: string; status: string; position: [number, number]; bearing: number; speed_kmh: number; order_id: string | null; route: [number, number][] }
 export interface LiveRoute { order_id: string; rider_id: string; coordinates: [number, number][] }
-export interface LiveSnapshot { type: 'live'; timestamp: number; riders: Rider[]; routes: LiveRoute[]; orders: Order[] }
+export interface LiveSnapshot { type: 'live'; timestamp: number; riders: Rider[]; routes: LiveRoute[]; orders: Order[]; menu?: MenuItem[] }
 export interface CampusGeoJSON { center: [number, number]; roads: GeoJSON.FeatureCollection; buildings: GeoJSON.FeatureCollection; canteens: Record<string, [number, number]>; destinations: Record<string, [number, number]> }

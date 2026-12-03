@@ -31,9 +31,11 @@ from load_balancer import (
 from models import (
     AcceptOrderRequest,
     AutoAssignRequest,
+    BulkMenuAvailabilityRequest,
     CancelOrderRequest,
     CancelReason,
     ConfirmUtrRequest,
+    CreateMenuItemRequest,
     CreateOrderRequest,
     CreatePaymentResponse,
     LoginRequest,
@@ -45,6 +47,7 @@ from models import (
     ScaleUsersRequest,
     SimulateDropRequest,
     SubmitUtrRequest,
+    UpdateMenuItemRequest,
     VerifyOtpRequest,
     VerifyPaymentRequest,
 )
@@ -58,12 +61,16 @@ from payments import (
     verify_webhook_signature,
 )
 from store import (
+    db_bulk_menu_availability,
+    db_delete_menu_item,
     db_fetch_order,
     db_fetch_visible_orders,
     db_get_stats,
+    db_insert_menu_item,
     db_insert_order,
     db_load_active_orders,
     db_load_menu,
+    db_update_menu_item,
     db_update_order,
     db_utr_exists,
 )
@@ -238,6 +245,7 @@ async def broadcast() -> None:
     for socket, account in tuple(connections.items()):
         payload = dict(base)
         payload["orders"] = visible_orders(account)
+        payload["menu"] = menu
         try:
             await socket.send_json(payload)
         except Exception:
@@ -347,9 +355,130 @@ async def auth_me(account: Account = Depends(current_account)) -> dict[str, Any]
     return {"credential": account.credential, "role": account.role, "name": account.name, "canteens": list(account.canteens), "rider_id": account.rider_id}
 
 
+def _assert_canteen_access(account: Account, canteen_name: str) -> None:
+    if canteen_name not in CANTEENS:
+        raise HTTPException(422, "Choose a valid campus canteen")
+    if account.role == Role.CANTEEN and canteen_name not in account.canteens:
+        raise HTTPException(403, f"Your account does not manage {canteen_name}")
+
+
 @app.get("/api/menu")
-async def get_menu() -> list[dict[str, Any]]:
-    return menu
+async def get_menu(canteen: str | None = None) -> list[dict[str, Any]]:
+    items = await run_db(db_load_menu) if is_db_enabled() else list(menu)
+    if is_db_enabled():
+        menu[:] = items
+        for row in items:
+            MENU_PREP_MINUTES[int(row["id"])] = int(row.get("prep_minutes") or 5)
+    if canteen:
+        return [item for item in items if item["canteen"] == canteen]
+    return items
+
+
+@app.post("/api/menu")
+async def create_menu_item(
+    body: CreateMenuItemRequest,
+    account: Account = Depends(require_role(Role.CANTEEN, Role.ADMIN)),
+) -> dict[str, Any]:
+    _assert_canteen_access(account, body.canteen)
+    if any(
+        item["canteen"] == body.canteen and item["name"].strip().lower() == body.name.lower()
+        for item in menu
+    ):
+        raise HTTPException(409, f"{body.name} is already on the {body.canteen} menu")
+
+    next_id = max((int(item["id"]) for item in menu), default=0) + 1
+    new_item: dict[str, Any] = {
+        "id": next_id,
+        "name": body.name,
+        "canteen": body.canteen,
+        "price": body.price,
+        "category": body.category,
+        "vegetarian": body.vegetarian,
+        "rating": 4.5,
+        "available": body.available,
+        "prep_minutes": body.prep_minutes,
+    }
+    if is_db_enabled():
+        new_item = await run_db(db_insert_menu_item, new_item)
+    menu.append(new_item)
+    MENU_PREP_MINUTES[int(new_item["id"])] = int(new_item.get("prep_minutes") or 5)
+    await broadcast()
+    return new_item
+
+
+@app.patch("/api/menu/{item_id}")
+async def update_menu_item(
+    item_id: int,
+    body: UpdateMenuItemRequest,
+    account: Account = Depends(require_role(Role.CANTEEN, Role.ADMIN)),
+) -> dict[str, Any]:
+    item = next((entry for entry in menu if int(entry["id"]) == item_id), None)
+    if not item:
+        raise HTTPException(404, "Menu item not found")
+    _assert_canteen_access(account, item["canteen"])
+
+    updates = body.model_dump(exclude_none=True)
+    if "name" in updates:
+        cleaned_name = str(updates["name"]).strip()
+        if any(
+            entry["id"] != item_id
+            and entry["canteen"] == item["canteen"]
+            and entry["name"].strip().lower() == cleaned_name.lower()
+            for entry in menu
+        ):
+            raise HTTPException(409, f"{cleaned_name} already exists in {item['canteen']}")
+        item["name"] = cleaned_name
+    if "price" in updates:
+        item["price"] = int(updates["price"])
+    if "category" in updates:
+        item["category"] = str(updates["category"]).strip()
+    if "vegetarian" in updates:
+        item["vegetarian"] = bool(updates["vegetarian"])
+    if "prep_minutes" in updates:
+        item["prep_minutes"] = int(updates["prep_minutes"])
+        MENU_PREP_MINUTES[item_id] = item["prep_minutes"]
+    if "available" in updates:
+        item["available"] = bool(updates["available"])
+
+    if is_db_enabled():
+        await run_db(db_update_menu_item, item)
+    await broadcast()
+    return item
+
+
+@app.delete("/api/menu/{item_id}")
+async def delete_menu_item(
+    item_id: int,
+    account: Account = Depends(require_role(Role.CANTEEN, Role.ADMIN)),
+) -> dict[str, Any]:
+    index = next((idx for idx, entry in enumerate(menu) if int(entry["id"]) == item_id), None)
+    if index is None:
+        raise HTTPException(404, "Menu item not found")
+    item = menu[index]
+    _assert_canteen_access(account, item["canteen"])
+    if is_db_enabled():
+        await run_db(db_delete_menu_item, item_id)
+    removed = menu.pop(index)
+    MENU_PREP_MINUTES.pop(item_id, None)
+    await broadcast()
+    return {"deleted": True, "item": removed}
+
+
+@app.post("/api/menu/bulk-availability")
+async def bulk_menu_availability(
+    body: BulkMenuAvailabilityRequest,
+    account: Account = Depends(require_role(Role.CANTEEN, Role.ADMIN)),
+) -> dict[str, Any]:
+    _assert_canteen_access(account, body.canteen)
+    updated_count = 0
+    for entry in menu:
+        if entry["canteen"] == body.canteen:
+            entry["available"] = body.available
+            updated_count += 1
+    if is_db_enabled():
+        await run_db(db_bulk_menu_availability, body.canteen, body.available)
+    await broadcast()
+    return {"canteen": body.canteen, "available": body.available, "updated_count": updated_count}
 
 
 @app.get("/api/campus/map")
@@ -399,7 +528,10 @@ async def create_order(body: CreateOrderRequest, account: Account = Depends(requ
         selected.append({"item_id": item["id"], "name": item["name"], "quantity": requested.quantity,
                          "unit_price": item["price"], "vegetarian": item["vegetarian"]})
     timestamp = now_iso()
-    item_prep = max((MENU_PREP_MINUTES.get(item["item_id"], 4) for item in selected), default=4)
+    item_prep = max(
+        (int(catalog[item["item_id"]].get("prep_minutes") or MENU_PREP_MINUTES.get(item["item_id"], 4)) for item in selected),
+        default=4,
+    )
     order = {"id": str(uuid4())[:8].upper(), "student": account.credential, "canteen": body.canteen,
              "destination": body.destination, "items": selected,
              "total": sum(item["quantity"] * item["unit_price"] for item in selected) + 25,

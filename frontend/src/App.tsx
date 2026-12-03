@@ -54,7 +54,7 @@ export default function App() {
       </div>
     </header>
     {session.role === 'STUDENT' && <StudentDashboard session={session} orders={orders} campus={campus} live={snapshot} onRefresh={refreshOrders} />}
-    {session.role === 'CANTEEN' && <CanteenDashboard session={session} orders={orders} onRefresh={refreshOrders} />}
+    {session.role === 'CANTEEN' && <CanteenDashboard session={session} orders={orders} live={snapshot} onRefresh={refreshOrders} />}
     {session.role === 'RIDER' && <RiderDashboard session={session} orders={orders} campus={campus} live={snapshot} onRefresh={refreshOrders} />}
     {session.role === 'ADMIN' && <AdminDashboard session={session} orders={orders} campus={campus} live={snapshot} onRefresh={refreshOrders} />}
     <footer className="border-t border-slate-100 bg-white px-4 py-5 text-center text-[10px] text-slate-400">Campus Connect · Amrita Vishwa Vidyapeetham, Ettimadai · Razorpay UPI (GPay, PhonePe, Paytm) &amp; Sandbox Checkout</footer>

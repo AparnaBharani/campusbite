@@ -63,6 +63,12 @@ MENU_PREP_MINUTES: dict[int, int] = {
     10: 2,  # Lime Juice
     11: 5,  # Paneer Roll
     12: 2,  # Tea
+    13: 3,  # Cold Coffee
+    14: 3,  # Veg Puff
+    15: 7,  # Chilli Parotta
+    16: 2,  # Filter Coffee
+    17: 8,  # Veg Biryani
+    18: 6,  # Chole Bhature
 }
 
 

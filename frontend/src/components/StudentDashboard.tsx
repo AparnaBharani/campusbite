@@ -26,9 +26,10 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
   const [selectedUpiOption, setSelectedUpiOption] = useState<string>('Google Pay');
   const [customUpiId, setCustomUpiId] = useState('');
   useEffect(() => { getMenu().then(setMenu).catch((err) => setError(err.message)); }, []);
+  useEffect(() => { if (live?.menu) setMenu(live.menu); }, [live?.menu]);
   useEffect(() => { getPaymentConfig(session.token).then(setPaymentConfig).catch(() => {}); }, [session.token]);
   useEffect(() => { getDispatchUtilization(session.token).then(setUtilization).catch(() => {}); }, [session.token, orders.length, live?.timestamp]);
-  const items = useMemo(() => menu.filter((item) => item.canteen === canteen && item.vegetarian && item.available), [menu, canteen]);
+  const items = useMemo(() => menu.filter((item) => item.canteen === canteen && item.available), [menu, canteen]);
   const activeOrder = useMemo(() => orders.find((order) => order.status !== 'DELIVERED' && order.status !== 'CANCELLED') ?? null, [orders]);
   const count = Object.values(cart).reduce((sum, quantity) => sum + quantity, 0);
   const subtotal = items.reduce((sum, item) => sum + item.price * (cart[item.id] ?? 0), 0);
@@ -137,11 +138,11 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
         {error && <div role="alert" className="mt-4 rounded-xl bg-red-50 p-3 text-xs font-semibold text-red-700">{error}</div>}
         <div className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
           {items.map((item) => <article key={item.id} className="rounded-2xl border border-slate-100 bg-white p-4 shadow-card transition hover:-translate-y-0.5 hover:shadow-lift">
-            <div className="flex items-start justify-between"><span className="grid h-11 w-11 place-items-center rounded-xl bg-emerald-50 text-xl">{item.category === 'Drinks' ? '🍋' : item.category === 'Meals' ? '🍛' : item.category === 'Rolls' ? '🌯' : '🥪'}</span><span className="rounded-lg bg-emerald-50 px-2 py-1 text-[9px] font-extrabold text-emerald-700">VEG · ★ {item.rating}</span></div>
+            <div className="flex items-start justify-between"><span className="grid h-11 w-11 place-items-center rounded-xl bg-emerald-50 text-xl">{item.category === 'Drinks' ? '🍋' : item.category === 'Meals' ? '🍛' : item.category === 'Rolls' ? '🌯' : '🥪'}</span><span className={`rounded-lg px-2 py-1 text-[9px] font-extrabold ${item.vegetarian ? 'bg-emerald-50 text-emerald-700' : 'bg-red-50 text-red-700'}`}>{item.vegetarian ? 'VEG' : 'NON-VEG'} · ★ {item.rating}</span></div>
             <h3 className="mt-4 text-sm font-extrabold">{item.name}</h3><p className="mt-1 text-[10px] font-semibold text-slate-500">{item.category} · {item.canteen} · ~{item.prep_minutes ?? 4}m prep</p>
             <div className="mt-4 flex items-center justify-between"><span className="text-sm font-extrabold">₹{item.price}</span>{cart[item.id] ? <div className="flex items-center gap-3 rounded-lg border border-orange-200 px-2 py-1 text-sm font-extrabold text-swiggy-orange"><button onClick={() => setCart((value) => ({ ...value, [item.id]: Math.max(0, (value[item.id] ?? 0)-1) }))}>−</button><span>{cart[item.id]}</span><button onClick={() => setCart((value) => ({ ...value, [item.id]: (value[item.id] ?? 0)+1 }))}>+</button></div> : <button onClick={() => setCart((value) => ({ ...value, [item.id]: 1 }))} className="rounded-lg border border-orange-200 px-4 py-1.5 text-xs font-extrabold text-swiggy-orange hover:bg-orange-50">ADD</button>}</div>
           </article>)}
-          {!items.length && <div className="rounded-2xl bg-slate-50 p-6 text-xs text-slate-500">Loading campus menu…</div>}
+          {!items.length && <div className="rounded-2xl bg-slate-50 p-6 text-xs text-slate-500">{menu.length ? `All items at ${canteen} are currently paused / sold out.` : 'Loading campus menu…'}</div>}
         </div>
       </section>
       <aside className="space-y-4">

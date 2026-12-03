@@ -69,9 +69,92 @@ def db_load_menu() -> list[dict[str, Any]]:
     prep_by_id = {item["id"]: item["prep_minutes"] for item in DEFAULT_MENU}
     with get_conn() as conn:
         rows = conn.execute(
-            "SELECT id, name, canteen, price, category, vegetarian, rating::float AS rating, available FROM menu_items ORDER BY id"
+            """
+            SELECT id, name, canteen, price, category, vegetarian, rating::float AS rating, available,
+                   COALESCE(prep_minutes, 5) AS prep_minutes
+            FROM menu_items
+            WHERE COALESCE(archived, FALSE) = FALSE
+            ORDER BY id
+            """
         ).fetchall()
-    return [{**dict(row), "prep_minutes": prep_by_id.get(row["id"], 4)} for row in rows]
+    return [
+        {**dict(row), "prep_minutes": int(row.get("prep_minutes") or prep_by_id.get(row["id"], 5))}
+        for row in rows
+    ]
+
+
+def db_insert_menu_item(item: dict[str, Any]) -> dict[str, Any]:
+    if not is_db_enabled():
+        return item
+    with get_conn() as conn:
+        next_row = conn.execute("SELECT COALESCE(MAX(id), 0) + 1 AS next_id FROM menu_items").fetchone()
+        next_id = int(next_row["next_id"])
+        row = conn.execute(
+            """
+            INSERT INTO menu_items (id, name, canteen, price, category, vegetarian, rating, available, prep_minutes, archived)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, FALSE)
+            RETURNING id, name, canteen, price, category, vegetarian, rating::float AS rating, available, prep_minutes
+            """,
+            (
+                next_id,
+                item["name"],
+                item["canteen"],
+                item["price"],
+                item["category"],
+                item["vegetarian"],
+                item.get("rating", 4.5),
+                item.get("available", True),
+                item.get("prep_minutes", 5),
+            ),
+        ).fetchone()
+        conn.commit()
+    return dict(row)
+
+
+def db_update_menu_item(item: dict[str, Any]) -> None:
+    if not is_db_enabled():
+        return
+    with get_conn() as conn:
+        conn.execute(
+            """
+            UPDATE menu_items
+            SET name = %s, price = %s, category = %s, vegetarian = %s, available = %s, prep_minutes = %s
+            WHERE id = %s
+            """,
+            (
+                item["name"],
+                item["price"],
+                item["category"],
+                item["vegetarian"],
+                item["available"],
+                item.get("prep_minutes", 5),
+                item["id"],
+            ),
+        )
+        conn.commit()
+
+
+def db_delete_menu_item(item_id: int) -> None:
+    if not is_db_enabled():
+        return
+    with get_conn() as conn:
+        used = conn.execute("SELECT 1 FROM order_items WHERE item_id = %s LIMIT 1", (item_id,)).fetchone()
+        if used:
+            conn.execute("UPDATE menu_items SET archived = TRUE, available = FALSE WHERE id = %s", (item_id,))
+        else:
+            conn.execute("DELETE FROM menu_items WHERE id = %s", (item_id,))
+        conn.commit()
+
+
+def db_bulk_menu_availability(canteen: str, available: bool) -> None:
+    if not is_db_enabled():
+        return
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE menu_items SET available = %s WHERE canteen = %s AND COALESCE(archived, FALSE) = FALSE",
+            (available, canteen),
+        )
+        conn.commit()
 
 
 def db_load_active_orders() -> dict[str, dict[str, Any]]:

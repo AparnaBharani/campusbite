@@ -62,7 +62,24 @@ export function useLive(token: string | null) {
   return { snapshot, connected };
 }
 
-export const getMenu = () => api<MenuItem[]>('/api/menu');
+export const getMenu = (canteen?: string) =>
+  api<MenuItem[]>(canteen ? `/api/menu?canteen=${encodeURIComponent(canteen)}` : '/api/menu');
+export const createMenuItem = (
+  token: string,
+  payload: { canteen: string; name: string; price: number; category: string; vegetarian: boolean; prep_minutes: number; available: boolean },
+) => api<MenuItem>('/api/menu', token, { method: 'POST', body: JSON.stringify(payload) });
+export const updateMenuItem = (
+  token: string,
+  itemId: number,
+  payload: Partial<{ name: string; price: number; category: string; vegetarian: boolean; prep_minutes: number; available: boolean }>,
+) => api<MenuItem>(`/api/menu/${itemId}`, token, { method: 'PATCH', body: JSON.stringify(payload) });
+export const deleteMenuItem = (token: string, itemId: number) =>
+  api<{ deleted: boolean; item: MenuItem }>(`/api/menu/${itemId}`, token, { method: 'DELETE' });
+export const bulkMenuAvailability = (token: string, canteen: string, available: boolean) =>
+  api<{ canteen: string; available: boolean; updated_count: number }>('/api/menu/bulk-availability', token, {
+    method: 'POST',
+    body: JSON.stringify({ canteen, available }),
+  });
 export const getOrders = (token: string) => api<Order[]>('/api/orders', token);
 export const getCampusMap = (token: string) => api<CampusGeoJSON>('/api/campus/map', token);
 export const getAdminStats = (token: string) => api<AdminStats>('/api/admin/stats', token);

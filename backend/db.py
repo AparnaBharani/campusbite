@@ -29,6 +29,12 @@ DEFAULT_MENU = [
     {"id": 10, "name": "Lime Juice", "canteen": "Main Canteen", "price": 30, "category": "Drinks", "vegetarian": True, "rating": 4.6, "available": True, "prep_minutes": 2},
     {"id": 11, "name": "Paneer Roll", "canteen": "Main Canteen", "price": 75, "category": "Rolls", "vegetarian": True, "rating": 4.4, "available": True, "prep_minutes": 5},
     {"id": 12, "name": "Tea", "canteen": "IT Canteen", "price": 15, "category": "Drinks", "vegetarian": True, "rating": 4.7, "available": True, "prep_minutes": 2},
+    {"id": 13, "name": "Cold Coffee", "canteen": "Main Canteen", "price": 45, "category": "Drinks", "vegetarian": True, "rating": 4.6, "available": True, "prep_minutes": 3},
+    {"id": 14, "name": "Veg Puff", "canteen": "IT Canteen", "price": 25, "category": "Snacks", "vegetarian": True, "rating": 4.5, "available": True, "prep_minutes": 3},
+    {"id": 15, "name": "Chilli Parotta", "canteen": "IT Canteen", "price": 70, "category": "Meals", "vegetarian": True, "rating": 4.6, "available": True, "prep_minutes": 7},
+    {"id": 16, "name": "Filter Coffee", "canteen": "MBA Canteen", "price": 20, "category": "Drinks", "vegetarian": True, "rating": 4.8, "available": True, "prep_minutes": 2},
+    {"id": 17, "name": "Veg Biryani", "canteen": "MBA Canteen", "price": 95, "category": "Meals", "vegetarian": True, "rating": 4.5, "available": True, "prep_minutes": 8},
+    {"id": 18, "name": "Chole Bhature", "canteen": "Main Canteen", "price": 80, "category": "Meals", "vegetarian": True, "rating": 4.6, "available": True, "prep_minutes": 6},
 ]
 
 DEFAULT_RIDERS = [
@@ -49,6 +55,7 @@ DEFAULT_RIDERS = [
 CORE_ACCOUNTS = [
     ("CB.SC.U4AIE24220", "cb.sc.u4aie24220@cb.students.amrita.edu", "Student (CB.SC.U4AIE24220)", "STUDENT", [], None),
     ("MC", "mc.canteen@amrita.edu", "Main Canteen Partner (MC)", "CANTEEN", ["Main Canteen", "IT Canteen"], None),
+    ("IT", "it.canteen@amrita.edu", "IT Canteen Partner (IT)", "CANTEEN", ["IT Canteen"], None),
     ("MBA", "mba.canteen@amrita.edu", "MBA Canteen Partner (MBA)", "CANTEEN", ["MBA Canteen"], None),
     ("Admin1", "admin@amrita.edu", "Admin Ops (Admin1)", "ADMIN", [], None),
     ("Ravi", "ravi.rider01@amrita.edu", "Ravi (Campus Rider)", "RIDER", [], "RIDER-01"),
@@ -181,8 +188,8 @@ def _seed_initial_data(conn: Any, *, seed_count: int = DEFAULT_SEED_USERS) -> No
     for item in DEFAULT_MENU:
         conn.execute(
             """
-            INSERT INTO menu_items (id, name, canteen, price, category, vegetarian, rating, available)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            INSERT INTO menu_items (id, name, canteen, price, category, vegetarian, rating, available, prep_minutes)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (id) DO NOTHING
             """,
             (
@@ -194,6 +201,7 @@ def _seed_initial_data(conn: Any, *, seed_count: int = DEFAULT_SEED_USERS) -> No
                 item["vegetarian"],
                 item["rating"],
                 item["available"],
+                item.get("prep_minutes", 5),
             ),
         )
 
