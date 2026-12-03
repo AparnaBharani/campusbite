@@ -1,5 +1,7 @@
-import { useEffect, useState } from 'react';
-import type { AdminStats, CampusGeoJSON, CostMatrixRow, DispatchState, FleetUtilization, LiveSnapshot, MenuItem, Order, PaymentConfigInfo, PaymentOrderSession, Session, SubmitUtrPayload, VerifyPaymentPayload } from './types';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { length, lineString, nearestPointOnLine, point } from '@turf/turf';
+import { createCampusRouter } from './campusRouting';
+import type { AdminStats, CampusGeoJSON, CampusMapData, CostMatrixRow, DispatchState, FleetUtilization, LiveSnapshot, MenuItem, Order, PaymentConfigInfo, PaymentOrderSession, RiderLocationMessage, Session, SubmitUtrPayload, VerifyPaymentPayload } from './types';
 
 const API_BASE = (import.meta.env.VITE_API_URL as string | undefined)?.replace(/\/$/, '') ?? '';
 
@@ -36,35 +38,154 @@ export async function registerStudent(payload: {
   });
 }
 
-export function useLive(token: string | null) {
+export function useLive(token: string | null, campus: CampusGeoJSON | null) {
   const [snapshot, setSnapshot] = useState<LiveSnapshot | null>(null);
   const [connected, setConnected] = useState(false);
+  const [liveError, setLiveError] = useState('');
+  const socketRef = useRef<WebSocket | null>(null);
+  const channelRef = useRef<BroadcastChannel | null>(null);
+  const overridesRef = useRef(new Map<string, { position: [number, number]; source: 'gps' | 'simulation'; updatedAt: number }>());
+  const routeCacheRef = useRef(new Map<string, [number, number][] | null>());
+  const campusRouter = useMemo(() => campus ? createCampusRouter(campus) : null, [campus]);
+
+  const applyLocation = useCallback((current: LiveSnapshot, message: RiderLocationMessage): LiveSnapshot => {
+    const rawPosition: [number, number] = [message.coordinates[1], message.coordinates[0]];
+    const activeOrder = current.orders.find((order) => order.id === message.order_id);
+    const routeKey = activeOrder ? `${activeOrder.canteen}\u0000${activeOrder.destination}` : '';
+    let routeCoordinates = routeKey ? routeCacheRef.current.get(routeKey) : undefined;
+    if (routeKey && routeCoordinates === undefined) {
+      routeCoordinates = activeOrder && campusRouter
+        ? campusRouter(activeOrder.canteen, activeOrder.destination)?.coordinates ?? null
+        : null;
+      routeCacheRef.current.set(routeKey, routeCoordinates);
+      if (routeCacheRef.current.size > 50) routeCacheRef.current.clear();
+    }
+    routeCoordinates ??= current.routes.find((item) => item.order_id === message.order_id)?.coordinates ?? null;
+    const projected = routeCoordinates && routeCoordinates.length >= 2
+      ? nearestPointOnLine(lineString(routeCoordinates), point(rawPosition))
+      : null;
+    const position = projected
+      ? projected.geometry.coordinates as [number, number]
+      : rawPosition;
+    overridesRef.current.set(message.rider_id, { position, source: message.source, updatedAt: Date.now() });
+    const remainingKm = routeCoordinates && projected
+      ? Math.max(0, length(lineString(routeCoordinates), { units: 'kilometers' }) - projected.properties.location)
+      : null;
+    return {
+      ...current,
+      riders: current.riders.map((rider) => rider.id === message.rider_id
+        ? { ...rider, position, order_id: message.order_id, location_source: message.source }
+        : rider),
+      orders: remainingKm === null ? current.orders : current.orders.map((order) => order.id === message.order_id
+        ? {
+          ...order,
+          remaining_meters: Math.round(remainingKm * 1000),
+          travel_eta_sec: Math.round((remainingKm / 18) * 3600),
+        }
+        : order),
+    };
+  }, [campusRouter]);
+
+  const mergeFreshLocations = useCallback((current: LiveSnapshot): LiveSnapshot => {
+    const now = Date.now();
+    const riders = current.riders.map((rider) => {
+      const override = overridesRef.current.get(rider.id);
+      if (!override) return rider;
+      if (now - override.updatedAt > 12_000) {
+        overridesRef.current.delete(rider.id);
+        return rider;
+      }
+      return { ...rider, position: override.position, location_source: override.source };
+    });
+    return { ...current, riders };
+  }, []);
+
+  const sendLocation = useCallback((message: RiderLocationMessage) => {
+    const socket = socketRef.current;
+    const channel = channelRef.current;
+    if ((!socket || socket.readyState !== WebSocket.OPEN) && !channel) return false;
+    if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
+    channel?.postMessage(message);
+    setSnapshot((current) => current ? applyLocation(current, message) : current);
+    setLiveError('');
+    return true;
+  }, [applyLocation]);
+
   useEffect(() => {
-    if (!token) { setSnapshot(null); setConnected(false); return; }
+    if (!token) {
+      setSnapshot(null);
+      setConnected(false);
+      setLiveError('');
+      socketRef.current = null;
+      channelRef.current?.close();
+      channelRef.current = null;
+      overridesRef.current.clear();
+      return;
+    }
     let socket: WebSocket | null = null;
     let timer = 0;
     let stopped = false;
+    const channel = typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel('campusbite-rider-location-v1');
+    channelRef.current = channel;
+    if (channel) {
+      channel.onmessage = (event: MessageEvent<unknown>) => {
+        const message = event.data as Partial<RiderLocationMessage> | null;
+        if (
+          !message
+          || message.type !== 'rider_location'
+          || typeof message.rider_id !== 'string'
+          || typeof message.order_id !== 'string'
+          || !Array.isArray(message.coordinates)
+          || message.coordinates.length !== 2
+          || message.coordinates.some((value) => typeof value !== 'number' || !Number.isFinite(value))
+          || (message.source !== 'gps' && message.source !== 'simulation')
+        ) return;
+        setSnapshot((current) => current ? applyLocation(current, message as RiderLocationMessage) : current);
+      };
+    }
     const base = API_BASE || window.location.origin;
-    const wsBase = base.replace(/^http/, 'ws');
+    const wsBase = import.meta.env.DEV && !API_BASE
+      ? `ws://${window.location.hostname}:8000`
+      : base.replace(/^http/, 'ws');
     const connect = () => {
       if (stopped) return;
       socket = new WebSocket(`${wsBase}/ws/live?token=${encodeURIComponent(token)}`);
-      socket.onopen = () => setConnected(true);
+      socketRef.current = socket;
+      socket.onopen = () => { setConnected(true); setLiveError(''); };
       socket.onmessage = (event) => {
-        try { setSnapshot(JSON.parse(event.data) as LiveSnapshot); } catch { /* Ignore malformed telemetry frames. */ }
+        try {
+          const message = JSON.parse(event.data) as LiveSnapshot;
+          if (message.type === 'live') setSnapshot(mergeFreshLocations(message));
+        } catch { /* Ignore malformed telemetry frames. */ }
       };
-      socket.onclose = () => { setConnected(false); if (!stopped) timer = window.setTimeout(connect, 1800); };
+      socket.onclose = () => {
+        if (socketRef.current === socket) socketRef.current = null;
+        setConnected(false);
+        if (!stopped) timer = window.setTimeout(connect, 1800);
+      };
       socket.onerror = () => socket?.close();
     };
     connect();
-    return () => { stopped = true; window.clearTimeout(timer); socket?.close(); };
-  }, [token]);
-  return { snapshot, connected };
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+      socket?.close();
+      channel?.close();
+      if (socketRef.current === socket) socketRef.current = null;
+      if (channelRef.current === channel) channelRef.current = null;
+    };
+  }, [token, applyLocation, mergeFreshLocations]);
+  return { snapshot, connected, liveError, sendLocation };
 }
 
 export const getMenu = () => api<MenuItem[]>('/api/menu');
 export const getOrders = (token: string) => api<Order[]>('/api/orders', token);
-export const getCampusMap = (token: string) => api<CampusGeoJSON>('/api/campus/map', token);
+export const getCampusMap = (token: string) => api<CampusMapData>('/api/campus/map', token);
+export async function getAmritaCampusMap(): Promise<CampusGeoJSON> {
+  const response = await fetch('/amrita_campus.geojson');
+  if (!response.ok) throw new Error(`Could not load Amrita campus GeoJSON (${response.status})`);
+  return response.json() as Promise<CampusGeoJSON>;
+}
 export const getAdminStats = (token: string) => api<AdminStats>('/api/admin/stats', token);
 export const scaleAdminUsers = (token: string, targetCount: number) =>
   api<AdminStats & { added: number }>('/api/admin/scale-users', token, {

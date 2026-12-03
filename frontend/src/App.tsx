@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { api, getCampusMap, getOrders, useLive } from './api';
+import { api, getAmritaCampusMap, getOrders, useLive } from './api';
 import type { CampusGeoJSON, Order, Role, Session } from './types';
 import LoginGate from './components/LoginGate';
 import StudentDashboard from './components/StudentDashboard';
@@ -17,7 +17,7 @@ export default function App() {
   const [session, setSession] = useState<Session | null>(() => readSession());
   const [orders, setOrders] = useState<Order[]>([]); const [campus, setCampus] = useState<CampusGeoJSON | null>(null);
   const [pageError, setPageError] = useState('');
-  const { snapshot, connected } = useLive(session?.token ?? null);
+  const { snapshot, connected, liveError, sendLocation } = useLive(session?.token ?? null, campus);
   const saveSession = useCallback((next: Session) => { sessionStorage.setItem(SESSION_KEY, JSON.stringify(next)); setSession(next); }, []);
   const logout = useCallback(() => { sessionStorage.removeItem(SESSION_KEY); setSession(null); setOrders([]); setCampus(null); }, []);
   const refreshOrders = useCallback(async () => {
@@ -29,7 +29,7 @@ export default function App() {
   useEffect(() => {
     if (!session) return;
     let cancelled = false;
-    Promise.all([api(`/api/auth/me`, session.token), getCampusMap(session.token), getOrders(session.token)])
+    Promise.all([api(`/api/auth/me`, session.token), getAmritaCampusMap(), getOrders(session.token)])
       .then(([, mapData, nextOrders]) => { if (!cancelled) { setCampus(mapData); setOrders(nextOrders); setPageError(''); } })
       .catch((error: unknown) => { if (!cancelled) { logout(); setPageError(error instanceof Error ? error.message : 'Session could not be restored'); } });
     return () => { cancelled = true; };
@@ -55,7 +55,7 @@ export default function App() {
     </header>
     {session.role === 'STUDENT' && <StudentDashboard session={session} orders={orders} campus={campus} live={snapshot} onRefresh={refreshOrders} />}
     {session.role === 'CANTEEN' && <CanteenDashboard session={session} orders={orders} onRefresh={refreshOrders} />}
-    {session.role === 'RIDER' && <RiderDashboard session={session} orders={orders} campus={campus} live={snapshot} onRefresh={refreshOrders} />}
+    {session.role === 'RIDER' && <RiderDashboard session={session} orders={orders} campus={campus} live={snapshot} liveError={liveError} sendLocation={sendLocation} onRefresh={refreshOrders} />}
     {session.role === 'ADMIN' && <AdminDashboard session={session} orders={orders} campus={campus} live={snapshot} onRefresh={refreshOrders} />}
     <footer className="border-t border-slate-100 bg-white px-4 py-5 text-center text-[10px] text-slate-400">Campus Connect · Amrita Vishwa Vidyapeetham, Ettimadai · Razorpay UPI (GPay, PhonePe, Paytm) &amp; Sandbox Checkout</footer>
   </div>;

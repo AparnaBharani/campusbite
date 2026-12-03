@@ -5,7 +5,8 @@ import type { Session } from '../types';
 interface Props { onLogin: (session: Session) => void }
 const accounts = [
   { label: 'Student', credential: 'CB.SC.U4AIE24220', note: 'Campus food storefront' },
-  { label: 'Canteen Partner', credential: 'MC', note: 'Accept orders & manage prep' },
+  { label: 'Main & IT Canteen Partner', credential: 'MC', note: 'Accept orders & manage prep' },
+  { label: 'MBA Canteen Partner', credential: 'MBA', note: 'Accept MBA Canteen orders' },
   { label: 'Campus Rider', credential: 'Ravi', note: 'Rider-01 delivery queue' },
   { label: 'Admin Ops', credential: 'Admin1', note: 'Campus fleet & DB stats' },
 ];
