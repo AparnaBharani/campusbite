@@ -143,7 +143,10 @@ export interface VerifyPaymentPayload {
   payment_app?: string;
   upi_id?: string;
 }
-export interface Rider { id: string; name: string; status: string; position: [number, number]; bearing: number; speed_kmh: number; order_id: string | null; route: [number, number][] }
+export interface Rider { id: string; name: string; status: string; position: [number, number]; bearing: number; speed_kmh: number; order_id: string | null; route: [number, number][]; location_source?: 'simulator' | 'gps' | 'simulation' }
 export interface LiveRoute { order_id: string; rider_id: string; coordinates: [number, number][] }
 export interface LiveSnapshot { type: 'live'; timestamp: number; riders: Rider[]; routes: LiveRoute[]; orders: Order[] }
-export interface CampusGeoJSON { center: [number, number]; roads: GeoJSON.FeatureCollection; buildings: GeoJSON.FeatureCollection; canteens: Record<string, [number, number]>; destinations: Record<string, [number, number]> }
+export type CampusGeoJSON = GeoJSON.FeatureCollection<GeoJSON.Geometry, Record<string, unknown>>;
+export interface CampusMapData { center: [number, number]; roads: GeoJSON.FeatureCollection; buildings: GeoJSON.FeatureCollection; canteens: Record<string, [number, number]>; destinations: Record<string, [number, number]> }
+export interface CampusRoute { coordinates: [number, number][]; distance_m: number; eta_min: number }
+export interface RiderLocationMessage { type: 'rider_location'; rider_id: string; order_id: string; coordinates: [number, number]; source: 'gps' | 'simulation' }
