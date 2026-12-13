@@ -7,3 +7,5 @@ shapely>=2.0,<3
 pydantic>=2.10,<3
 psycopg[binary]>=3.2,<4
 psycopg-pool>=3.2,<4
+redis>=5.2,<6
+numpy>=1.26,<3

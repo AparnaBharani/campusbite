@@ -1,25 +1,75 @@
 import { useCallback, useEffect, useState } from 'react';
-import { api, getAmritaCampusMap, getOrders, useLive } from './api';
+import { api, getAmritaCampusMap, getOrders, logoutApi, useLive } from './api';
 import type { CampusGeoJSON, Order, Role, Session } from './types';
-import LoginGate from './components/LoginGate';
+import LoginGate, { type PortalKey } from './components/LoginGate';
 import StudentDashboard from './components/StudentDashboard';
 import CanteenDashboard from './components/CanteenDashboard';
 import RiderDashboard from './components/RiderDashboard';
 import AdminDashboard from './components/AdminDashboard';
+import { SwiggyPinLogo } from './components/SwiggyBrand';
 
 const SESSION_KEY = 'campus-connect-session-v1';
 function readSession(): Session | null {
   try { return JSON.parse(sessionStorage.getItem(SESSION_KEY) ?? 'null') as Session | null; } catch { return null; }
 }
 const roleLabel: Record<Role, string> = { STUDENT: 'Student', CANTEEN: 'Canteen Partner', RIDER: 'Campus Rider', ADMIN: 'Admin Ops' };
+const rolePath: Record<Role, string> = { STUDENT: '/student', CANTEEN: '/canteen', RIDER: '/rider', ADMIN: '/admin' };
+const portalLoginPath: Record<PortalKey, string> = {
+  student: '/login/student',
+  canteen: '/login/canteen',
+  rider: '/login/rider',
+  admin: '/login/admin',
+};
+
+function parseRoute(pathname: string): { portal: PortalKey; dashboardRole: Role | null } {
+  const clean = pathname.replace(/\/+$/, '') || '/';
+  if (clean === '/canteen' || clean === '/login/canteen') return { portal: 'canteen', dashboardRole: clean === '/canteen' ? 'CANTEEN' : null };
+  if (clean === '/rider' || clean === '/login/rider') return { portal: 'rider', dashboardRole: clean === '/rider' ? 'RIDER' : null };
+  if (clean === '/admin' || clean === '/login/admin') return { portal: 'admin', dashboardRole: clean === '/admin' ? 'ADMIN' : null };
+  if (clean === '/student') return { portal: 'student', dashboardRole: 'STUDENT' };
+  return { portal: 'student', dashboardRole: null };
+}
 
 export default function App() {
   const [session, setSession] = useState<Session | null>(() => readSession());
-  const [orders, setOrders] = useState<Order[]>([]); const [campus, setCampus] = useState<CampusGeoJSON | null>(null);
+  const [pathname, setPathname] = useState<string>(() => window.location.pathname);
+  const [orders, setOrders] = useState<Order[]>([]);
+  const [campus, setCampus] = useState<CampusGeoJSON | null>(null);
   const [pageError, setPageError] = useState('');
   const { snapshot, connected, liveError, sendLocation } = useLive(session?.token ?? null, campus);
-  const saveSession = useCallback((next: Session) => { sessionStorage.setItem(SESSION_KEY, JSON.stringify(next)); setSession(next); }, []);
-  const logout = useCallback(() => { sessionStorage.removeItem(SESSION_KEY); setSession(null); setOrders([]); setCampus(null); }, []);
+
+  const navigate = useCallback((nextPath: string, replace = false) => {
+    if (window.location.pathname !== nextPath) {
+      if (replace) window.history.replaceState({}, '', nextPath);
+      else window.history.pushState({}, '', nextPath);
+    }
+    setPathname(nextPath);
+  }, []);
+
+  useEffect(() => {
+    const onPopState = () => setPathname(window.location.pathname);
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  const saveSession = useCallback((next: Session) => {
+    sessionStorage.setItem(SESSION_KEY, JSON.stringify(next));
+    setSession(next);
+    navigate(rolePath[next.role]);
+  }, [navigate]);
+
+  const logout = useCallback(() => {
+    const currentRole = session?.role;
+    const tok = session?.token;
+    sessionStorage.removeItem(SESSION_KEY);
+    setSession(null);
+    setOrders([]);
+    setCampus(null);
+    void logoutApi(tok).catch(() => {});
+    const nextPortal: PortalKey = currentRole === 'CANTEEN' ? 'canteen' : currentRole === 'RIDER' ? 'rider' : currentRole === 'ADMIN' ? 'admin' : 'student';
+    navigate(portalLoginPath[nextPortal]);
+  }, [navigate, session?.role, session?.token]);
+
   const refreshOrders = useCallback(async () => {
     if (!session) return;
     const next = await getOrders(session.token);
@@ -30,10 +80,33 @@ export default function App() {
     if (!session) return;
     let cancelled = false;
     Promise.all([api(`/api/auth/me`, session.token), getAmritaCampusMap(), getOrders(session.token)])
-      .then(([, mapData, nextOrders]) => { if (!cancelled) { setCampus(mapData); setOrders(nextOrders); setPageError(''); } })
-      .catch((error: unknown) => { if (!cancelled) { logout(); setPageError(error instanceof Error ? error.message : 'Session could not be restored'); } });
+      .then(([, mapData, nextOrders]) => {
+        if (!cancelled) {
+          setCampus(mapData);
+          setOrders(nextOrders);
+          setPageError('');
+        }
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) {
+          sessionStorage.removeItem(SESSION_KEY);
+          setSession(null);
+          setOrders([]);
+          setCampus(null);
+          setPageError(error instanceof Error ? error.message : 'Session could not be restored');
+        }
+      });
     return () => { cancelled = true; };
-  }, [session?.token, logout]);
+  }, [session?.token]);
+
+  useEffect(() => {
+    if (!session) return;
+    const expected = rolePath[session.role];
+    const clean = pathname.replace(/\/+$/, '') || '/';
+    if (clean === '/' || clean.startsWith('/login')) {
+      navigate(expected, true);
+    }
+  }, [session, pathname, navigate]);
 
   useEffect(() => { if (snapshot?.orders) setOrders(snapshot.orders); }, [snapshot]);
 
@@ -45,18 +118,169 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [session, connected]);
 
-  if (!session) return <><LoginGate onLogin={saveSession} />{pageError && <div className="fixed bottom-4 left-1/2 -translate-x-1/2 rounded-xl bg-red-700 px-4 py-2 text-xs font-bold text-white">{pageError}</div>}</>;
-  return <div className="min-h-screen bg-[#fafafa]">
-    <header className="sticky top-0 z-30 border-b border-slate-100 bg-white/95 shadow-[0_5px_24px_rgba(32,33,36,.05)] backdrop-blur">
-      <div className="mx-auto flex h-[72px] max-w-7xl items-center justify-between gap-4 px-4 sm:px-6">
-        <div className="flex items-center gap-3"><div className="grid h-10 w-10 place-items-center rounded-xl bg-swiggy-orange text-2xl font-extrabold text-white">⌁</div><div><div className="text-sm font-extrabold leading-tight">Campus Connect</div><div className="text-[9px] font-extrabold uppercase tracking-[.14em] text-swiggy-orange">Swiggy Prototype</div></div><span className="hidden h-7 w-px bg-slate-200 sm:block" /><span className="hidden text-xs font-bold text-slate-500 sm:block">Amrita Ettimadai</span></div>
-        <div className="flex items-center gap-3"><div className="hidden text-right sm:block"><div className="text-xs font-extrabold">{session.name}</div><div className="text-[9px] font-bold uppercase tracking-wider text-slate-400">{roleLabel[session.role]} · <span className={connected ? 'text-emerald-600' : 'text-amber-600'}>{connected ? 'LIVE' : 'CONNECTING'}</span></div></div><button onClick={logout} className="rounded-lg border border-slate-200 px-3 py-2 text-[10px] font-extrabold text-slate-600 hover:bg-slate-50">Sign out</button></div>
-      </div>
-    </header>
-    {session.role === 'STUDENT' && <StudentDashboard session={session} orders={orders} campus={campus} live={snapshot} onRefresh={refreshOrders} />}
-    {session.role === 'CANTEEN' && <CanteenDashboard session={session} orders={orders} live={snapshot} onRefresh={refreshOrders} />}
-    {session.role === 'RIDER' && <RiderDashboard session={session} orders={orders} campus={campus} live={snapshot} liveError={liveError} sendLocation={sendLocation} onRefresh={refreshOrders} />}
-    {session.role === 'ADMIN' && <AdminDashboard session={session} orders={orders} campus={campus} live={snapshot} onRefresh={refreshOrders} />}
-    <footer className="border-t border-slate-100 bg-white px-4 py-5 text-center text-[10px] text-slate-400">Campus Connect · Amrita Vishwa Vidyapeetham, Ettimadai · Razorpay UPI (GPay, PhonePe, Paytm) &amp; Sandbox Checkout</footer>
-  </div>;
+  const routeInfo = parseRoute(pathname);
+
+  if (!session) {
+    return (
+      <>
+        <LoginGate
+          portal={routeInfo.portal}
+          onSelectPortal={(portal) => navigate(portalLoginPath[portal])}
+          onLogin={saveSession}
+        />
+        {pageError && (
+          <div className="fixed bottom-4 left-1/2 z-50 -translate-x-1/2 rounded-xl bg-red-700 px-4 py-2 text-xs font-bold text-white shadow-lift">
+            {pageError}
+          </div>
+        )}
+      </>
+    );
+  }
+
+  const wrongPortal = routeInfo.dashboardRole && routeInfo.dashboardRole !== session.role;
+  const activeOrdersCount = orders.filter((o) => !['DELIVERED', 'CANCELLED'].includes(o.status)).length;
+
+  return (
+    <div className="flex min-h-screen flex-col bg-white">
+      {/* Swiggy-inspired Sticky White Top Navbar */}
+      <header className="sticky top-0 z-30 border-b border-slate-100 bg-white shadow-nav">
+        <div className="mx-auto flex h-20 max-w-[1280px] items-center justify-between gap-4 px-4 sm:px-6">
+          <div className="flex items-center gap-4 sm:gap-7">
+            <button
+              type="button"
+              onClick={() => navigate(rolePath[session.role])}
+              className="group flex items-center gap-2.5 text-left"
+            >
+              <span className="grid h-11 w-11 place-items-center rounded-xl bg-swiggy-orange text-white shadow-sm transition group-hover:scale-105">
+                <SwiggyPinLogo className="h-6 w-6" />
+              </span>
+              <span className="hidden sm:block">
+                <span className="block font-display text-base font-extrabold tracking-tight text-swiggy-ink">
+                  Swiggy <span className="text-swiggy-orange">Campus</span>
+                </span>
+                <span className="block text-[10px] font-bold uppercase tracking-wider text-swiggy-slate">
+                  {roleLabel[session.role]} Portal
+                </span>
+              </span>
+            </button>
+
+            <div className="hidden items-center gap-2 border-l border-slate-200 pl-5 md:flex">
+              <span className="text-xs font-extrabold text-swiggy-ink underline decoration-2 underline-offset-4">
+                Amrita Vishwa Vidyapeetham
+              </span>
+              <span className="text-xs font-medium text-swiggy-slate">Ettimadai Campus, Coimbatore</span>
+              <span className="text-xs font-extrabold text-swiggy-orange">▾</span>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-3 sm:gap-5">
+            <div className="hidden items-center gap-2 rounded-full border border-slate-200 bg-slate-50 px-3 py-1.5 text-[11px] font-bold text-swiggy-charcoal sm:flex">
+              <span className={`h-2 w-2 rounded-full ${connected ? 'animate-pulse bg-swiggy-green' : 'bg-amber-500'}`} />
+              <span>{connected ? 'Live GPS & Orders' : 'Reconnecting…'}</span>
+            </div>
+
+            {activeOrdersCount > 0 && (
+              <span className="hidden rounded-full bg-orange-50 px-3 py-1.5 text-[11px] font-extrabold text-swiggy-orange md:inline-flex">
+                {activeOrdersCount} Active
+              </span>
+            )}
+
+            <div className="flex items-center gap-2.5">
+              <div className="hidden text-right sm:block">
+                <div className="text-xs font-extrabold text-swiggy-ink">{session.name}</div>
+                <div className="text-[10px] font-semibold text-swiggy-slate">
+                  {rolePath[session.role]} · {session.credential}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={logout}
+                className="rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-extrabold text-swiggy-charcoal transition hover:border-swiggy-orange hover:text-swiggy-orange"
+              >
+                Sign out
+              </button>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <main className="flex-1 bg-[#f8f8fb]">
+        {wrongPortal ? (
+          <div className="mx-auto max-w-xl px-4 py-16 text-center">
+            <div className="rounded-3xl border border-orange-200 bg-white p-8 shadow-card">
+              <div className="mx-auto grid h-14 w-14 place-items-center rounded-2xl bg-orange-50 text-2xl">🔒</div>
+              <h1 className="mt-4 font-display text-xl font-extrabold text-swiggy-ink">Portal Access Restricted</h1>
+              <p className="mt-2 text-sm text-swiggy-slate">
+                You are signed in as <strong className="text-swiggy-ink">{session.name}</strong> ({roleLabel[session.role]}), which does not have access to{' '}
+                <code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs">{pathname}</code>.
+              </p>
+              <div className="mt-6 flex flex-wrap justify-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => navigate(rolePath[session.role])}
+                  className="rounded-xl bg-swiggy-orange px-5 py-2.5 text-xs font-extrabold text-white shadow-sm hover:bg-[#e64800]"
+                >
+                  Open {roleLabel[session.role]} Portal ({rolePath[session.role]})
+                </button>
+                <button
+                  type="button"
+                  onClick={logout}
+                  className="rounded-xl border border-slate-200 bg-white px-5 py-2.5 text-xs font-extrabold text-swiggy-charcoal hover:bg-slate-50"
+                >
+                  Sign out &amp; Switch Account
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : (
+          <>
+            {session.role === 'STUDENT' && <StudentDashboard session={session} orders={orders} campus={campus} live={snapshot} onRefresh={refreshOrders} />}
+            {session.role === 'CANTEEN' && <CanteenDashboard session={session} orders={orders} live={snapshot} onRefresh={refreshOrders} />}
+            {session.role === 'RIDER' && <RiderDashboard session={session} orders={orders} campus={campus} live={snapshot} liveError={liveError} sendLocation={sendLocation} onRefresh={refreshOrders} />}
+            {session.role === 'ADMIN' && <AdminDashboard session={session} orders={orders} campus={campus} live={snapshot} onRefresh={refreshOrders} />}
+          </>
+        )}
+      </main>
+
+      {/* Authentic Swiggy Dark Footer */}
+      <footer className="bg-swiggy-ink text-white">
+        <div className="mx-auto grid max-w-[1280px] gap-8 px-4 py-12 sm:grid-cols-2 sm:px-6 lg:grid-cols-4">
+          <div>
+            <div className="flex items-center gap-2.5">
+              <span className="grid h-9 w-9 place-items-center rounded-xl bg-swiggy-orange text-white">
+                <SwiggyPinLogo className="h-5 w-5" />
+              </span>
+              <span className="font-display text-lg font-extrabold">Swiggy Campus</span>
+            </div>
+            <p className="mt-3 text-xs leading-relaxed text-slate-400">
+              Campus Connect · Amrita Vishwa Vidyapeetham, Ettimadai. Hyperlocal canteen ordering, live 3D telemetry &amp; bipartite dispatch.
+            </p>
+          </div>
+          <div>
+            <div className="text-xs font-extrabold uppercase tracking-wider text-white">Campus Canteens</div>
+            <ul className="mt-3 space-y-2 text-xs text-slate-400">
+              <li>Main Canteen (MC)</li>
+              <li>IT Canteen (IT)</li>
+              <li>MBA Canteen (MBA)</li>
+            </ul>
+          </div>
+          <div>
+            <div className="text-xs font-extrabold uppercase tracking-wider text-white">Portals</div>
+            <ul className="mt-3 space-y-2 text-xs text-slate-400">
+              <li><button type="button" onClick={() => navigate('/student')} className="hover:text-white">Student Storefront (/student)</button></li>
+              <li><button type="button" onClick={() => navigate('/canteen')} className="hover:text-white">Canteen Partner (/canteen)</button></li>
+              <li><button type="button" onClick={() => navigate('/rider')} className="hover:text-white">Delivery Fleet (/rider)</button></li>
+              <li><button type="button" onClick={() => navigate('/admin')} className="hover:text-white">Admin Ops (/admin)</button></li>
+            </ul>
+          </div>
+          <div>
+            <div className="text-xs font-extrabold uppercase tracking-wider text-white">Payments &amp; Routing</div>
+            <p className="mt-3 text-xs leading-relaxed text-slate-400">
+              Razorpay UPI (GPay, PhonePe, Paytm), Direct UPI QR/UTR &amp; OpenStreetMap 3D campus routing across 40 landmarks.
+            </p>
+          </div>
+        </div>
+      </footer>
+    </div>
+  );
 }

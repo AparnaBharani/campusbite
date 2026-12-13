@@ -24,6 +24,11 @@ def _bearing(a: list[float], b: list[float]) -> float:
     return (math.degrees(math.atan2(y, x)) + 360) % 360
 
 
+def _angle_delta(b1: float, b2: float) -> float:
+    diff = abs(b2 - b1) % 360.0
+    return 360.0 - diff if diff > 180.0 else diff
+
+
 def _segment_length(a: list[float], b: list[float]) -> float:
     return math.hypot((b[0]-a[0])*111_320*math.cos(math.radians((a[1]+b[1])/2)), (b[1]-a[1])*111_320)
 
@@ -45,9 +50,11 @@ class GpsSimulator:
             patrol_target = graph_nodes[(index*17+43) % len(graph_nodes)] if graph_nodes else nearest
             route = self._node_path(nearest, patrol_target) if nearest is not None and patrol_target is not None else [start]
             self.riders[rider_id] = {"id": rider_id, "name": name, "status": "AVAILABLE", "position": start,
-                                     "bearing": 0.0, "speed_kmh": 18.0, "order_id": None, "order_ids": [],
+                                     "bearing": 0.0, "speed_kmh": 16.0, "order_id": None, "order_ids": [],
                                      "route": route, "purpose": "PATROL", "progress_m": 0.0, "route_index": 0,
-                                     "patrol_index": (index*17+43) % max(1, len(graph_nodes)), "order": None}
+                                     "patrol_index": (index*17+43) % max(1, len(graph_nodes)), "order": None,
+                                     "location_source": None, "external_location_until": 0.0,
+                                     "last_external_pos": None, "last_external_at": 0.0}
 
     def _node_path(self, start: Any, end: Any) -> list[list[float]]:
         if start is None or end is None:
@@ -82,6 +89,7 @@ class GpsSimulator:
             rider["route"] = self.path(order["canteen"], order["destination"])
             rider["route_index"] = 0
             rider["progress_m"] = 0.0
+            rider["speed_kmh"] = 0.0
         return rider["id"]
 
     def request_rider(self, order: dict[str, Any]) -> str:
@@ -112,9 +120,21 @@ class GpsSimulator:
                 order_ids.append(order["id"])
             rider["purpose"] = "ORDER"
             rider["order"] = order
-            if order["status"] == "OUT_FOR_DELIVERY":
+            if order["status"] in ("OUT_FOR_DELIVERY", "FOOD_RECEIVED"):
                 rider["status"] = "OUT_FOR_DELIVERY"
                 rider["route"] = self.path(order["canteen"], order["destination"])
+                rider["route_index"] = 0
+                rider["progress_m"] = 0.0
+                rider["position"] = rider["route"][0]
+                if order["status"] == "FOOD_RECEIVED":
+                    order["food_received_at"] = time.time() - 1
+            elif order["status"] == "RIDER_AT_CANTEEN":
+                rider["status"] = "AT_CANTEEN"
+                pickup = self.campus.graph.nodes[self.campus.landmark_nodes[order["canteen"]]]
+                rider["route"] = [[float(pickup["x"]), float(pickup["y"])]]
+                rider["route_index"] = 0
+                rider["progress_m"] = 0.0
+                rider["position"] = rider["route"][0]
             elif order["status"] == "ARRIVED_AT_HOSTEL":
                 rider["status"] = "ARRIVED_AT_HOSTEL"
                 rider["route"] = self.path(order["canteen"], order["destination"])
@@ -143,6 +163,36 @@ class GpsSimulator:
         rider["route_index"] = 0
         rider["progress_m"] = 0.0
         rider["position"] = rider["route"][0]
+        rider["location_source"] = "simulator"
+        rider["external_location_until"] = 0.0
+
+    def update_external_location(self, rider_id: str, order_id: str, position: list[float], source: str = "gps") -> list[float]:
+        rider = self.riders.get(rider_id)
+        if not rider or rider.get("order_id") != order_id or rider["status"] != "OUT_FOR_DELIVERY":
+            raise ValueError("Rider does not have this active delivery route")
+        route = rider["route"]
+        snapped, index, fraction = self.campus.snap_to_route(route, position)
+        if _segment_length(position, snapped) > 250:
+            raise ValueError("Rider location is too far from the active campus route")
+        now_mono = time.monotonic()
+        prev_pos = rider.get("last_external_pos") or rider["position"]
+        prev_at = float(rider.get("last_external_at") or 0.0)
+        dt = now_mono - prev_at if prev_at > 0 else 0.0
+        if dt >= 0.25:
+            moved_m = _segment_length(prev_pos, snapped)
+            instant_kmh = min(42.0, max(0.0, (moved_m / dt) * 3.6))
+            rider["speed_kmh"] = round(instant_kmh, 1)
+        else:
+            rider["speed_kmh"] = round(self._target_speed_kmh(rider), 1)
+        rider["last_external_pos"] = snapped
+        rider["last_external_at"] = now_mono
+        rider["position"] = snapped
+        rider["route_index"] = index
+        rider["progress_m"] = _segment_length(route[index], route[index + 1]) * fraction
+        rider["bearing"] = _bearing(route[index], route[index + 1])
+        rider["location_source"] = source
+        rider["external_location_until"] = now_mono + 12.0
+        return snapped
 
     def remaining_meters(self, rider_id: str) -> float:
         rider = self.riders[rider_id]
@@ -177,10 +227,74 @@ class GpsSimulator:
             target = nodes[rider["patrol_index"]]
             rider["route"] = self._node_path(nearest, target)
 
-    def _advance(self, rider: dict[str, Any], meters: float) -> None:
+    def _travelled_meters(self, rider: dict[str, Any]) -> float:
         route = rider["route"]
-        if not route:
+        idx = rider["route_index"]
+        if len(route) < 2 or idx <= 0:
+            return rider.get("progress_m", 0.0)
+        done = sum(_segment_length(a, b) for a, b in zip(route[:idx], route[1:idx + 1]))
+        return done + rider.get("progress_m", 0.0)
+
+    def _target_speed_kmh(self, rider: dict[str, Any]) -> float:
+        status = rider.get("status")
+        route = rider["route"]
+        idx = rider["route_index"]
+        if status in ("RIDER_REQUESTED", "AT_CANTEEN", "ARRIVED_AT_HOSTEL") or len(route) < 2 or idx >= len(route) - 1:
+            return 0.0
+
+        seg_len = max(0.1, _segment_length(route[idx], route[idx + 1]))
+        # Base speed scales with segment length (longer straightaways are faster than tight campus paths).
+        base_speed = 24.0 if seg_len >= 40.0 else 19.5 if seg_len >= 18.0 else 15.0
+        if status == "PATROL":
+            base_speed *= 0.8
+
+        # Turn-curvature slowdown when approaching or exiting a bend.
+        turn_factor = 1.0
+        if idx + 2 < len(route):
+            seg_rem = max(0.0, seg_len - rider.get("progress_m", 0.0))
+            if seg_rem <= 18.0:
+                b1 = _bearing(route[idx], route[idx + 1])
+                b2 = _bearing(route[idx + 1], route[idx + 2])
+                turn = _angle_delta(b1, b2)
+                if turn >= 55.0:
+                    turn_factor = 0.48
+                elif turn >= 25.0:
+                    turn_factor = 0.68
+                elif turn >= 10.0:
+                    turn_factor = 0.85
+
+        # Smooth acceleration from start and deceleration approaching pickup/hostel destination.
+        travelled = self._travelled_meters(rider)
+        remaining = self.remaining_meters(rider["id"])
+        ramp_factor = 1.0
+        if travelled < 20.0:
+            ramp_factor = min(ramp_factor, 0.52 + 0.48 * (travelled / 20.0))
+        if remaining < 35.0 and rider.get("purpose") == "ORDER":
+            ramp_factor = min(ramp_factor, 0.38 + 0.62 * (remaining / 35.0))
+
+        # Mild campus traffic moderation when multiple riders are simultaneously on delivery.
+        busy_riders = sum(1 for r in self.riders.values() if r.get("purpose") == "ORDER")
+        traffic_factor = 0.86 if busy_riders >= 4 else 0.93 if busy_riders >= 2 else 1.0
+
+        return max(6.0, min(28.0, base_speed * turn_factor * ramp_factor * traffic_factor))
+
+    def _advance(self, rider: dict[str, Any], dt_sec: float = 0.2) -> None:
+        if rider.get("external_location_until", 0.0) > time.monotonic():
             return
+        if rider.get("location_source") in ("gps", "simulation"):
+            rider["location_source"] = "simulator"
+        if rider.get("status") in ("RIDER_REQUESTED", "AT_CANTEEN", "ARRIVED_AT_HOSTEL"):
+            rider["speed_kmh"] = 0.0
+            return
+        route = rider["route"]
+        if not route or rider["route_index"] >= len(route) - 1:
+            rider["speed_kmh"] = 0.0
+            return
+        target_speed = self._target_speed_kmh(rider)
+        prev_speed = float(rider.get("speed_kmh") or 0.0)
+        smoothed_speed = target_speed if prev_speed <= 0.5 else prev_speed + (target_speed - prev_speed) * 0.35
+        rider["speed_kmh"] = round(smoothed_speed, 1)
+        meters = (smoothed_speed / 3.6) * SIMULATION_SPEED_MULTIPLIER * dt_sec
         while meters > 0 and rider["route_index"] < len(route)-1:
             index = rider["route_index"]
             start, end = route[index], route[index+1]
@@ -202,7 +316,10 @@ class GpsSimulator:
         riders = []
         active_routes = []
         for rider in self.riders.values():
-            riders.append({key: rider[key] for key in ("id", "name", "status", "position", "bearing", "speed_kmh", "order_id", "route")})
+            state = {key: rider[key] for key in ("id", "name", "status", "position", "bearing", "speed_kmh", "order_id", "route")}
+            if rider.get("location_source"):
+                state["location_source"] = rider["location_source"]
+            riders.append(state)
             if rider["order_id"]:
                 active_routes.append({"order_id": rider["order_id"], "rider_id": rider["id"], "coordinates": rider["route"]})
         return {"type": "live", "timestamp": time.time(), "riders": riders, "routes": active_routes}
@@ -210,12 +327,14 @@ class GpsSimulator:
     async def run(self) -> None:
         while True:
             for rider in self.riders.values():
-                self._advance(rider, (rider["speed_kmh"] / 3.6) * SIMULATION_SPEED_MULTIPLIER * 0.2)
+                self._advance(rider, 0.2)
                 if rider["purpose"] == "ORDER" and rider["route_index"] >= len(rider["route"])-1:
                     if rider["status"] == "HEADING_TO_CANTEEN":
                         rider["status"] = "AT_CANTEEN"
+                        rider["speed_kmh"] = 0.0
                     elif rider["status"] == "OUT_FOR_DELIVERY":
                         rider["status"] = "ARRIVED_AT_HOSTEL"
+                        rider["speed_kmh"] = 0.0
                 if rider["purpose"] == "PATROL" and rider["route_index"] >= len(rider["route"])-1:
                     nodes = list(self.campus.graph.nodes)
                     if nodes:

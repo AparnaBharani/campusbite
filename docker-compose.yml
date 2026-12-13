@@ -1,5 +1,6 @@
 services:
   app:
+    image: ${CAMPUSBITE_IMAGE:-campusbite2-app:local}
     build: .
     environment:
       NODE_ENV: development

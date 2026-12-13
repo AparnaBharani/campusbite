@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { length, lineString, nearestPointOnLine, point } from '@turf/turf';
 import { createCampusRouter } from './campusRouting';
-import type { AdminStats, CampusGeoJSON, CampusMapData, CostMatrixRow, DispatchState, FleetUtilization, LiveSnapshot, MenuItem, Order, PaymentConfigInfo, PaymentOrderSession, RiderLocationMessage, Session, SubmitUtrPayload, VerifyPaymentPayload } from './types';
+import type { AdminStats, CampusGeoJSON, CampusLocations, CampusMapData, CostMatrixRow, DispatchState, FleetUtilization, LiveSnapshot, MenuItem, Order, PaymentConfigInfo, PaymentOrderSession, RecommendationsResponse, RiderLocationMessage, SearchResponse, Session, SmtpStatus, SubmitUtrPayload, VerifyPaymentPayload } from './types';
 
 const API_BASE = (import.meta.env.VITE_API_URL as string | undefined)?.replace(/\/$/, '') ?? '';
 
@@ -9,7 +9,7 @@ export async function api<T>(path: string, token?: string, init: RequestInit = {
   const headers = new Headers(init.headers);
   if (init.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
   if (token) headers.set('Authorization', `Bearer ${token}`);
-  const response = await fetch(`${API_BASE}${path}`, { ...init, headers });
+  const response = await fetch(`${API_BASE}${path}`, { credentials: 'include', ...init, headers });
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
     const message = typeof body.detail === 'string' ? body.detail : `Request failed (${response.status})`;
@@ -38,6 +38,26 @@ export async function registerStudent(payload: {
   });
 }
 
+export const getOtpStatus = () => api<SmtpStatus>('/api/auth/otp-status');
+export const requestEmailOtp = (email: string) =>
+  api<{ message: string }>('/api/auth/request-otp', undefined, {
+    method: 'POST',
+    body: JSON.stringify({ email }),
+  });
+export const verifyEmailOtpLogin = (email: string, code: string) =>
+  api<Session>('/api/auth/verify-otp-login', undefined, {
+    method: 'POST',
+    body: JSON.stringify({ email, code }),
+  });
+export const logoutApi = (token?: string) =>
+  api<{ message: string }>('/api/auth/logout', token, { method: 'POST', body: '{}' });
+export const setAccountPassword = (token: string, password: string) =>
+  api<{ message: string }>('/api/auth/set-password', token, { method: 'POST', body: JSON.stringify({ password }) });
+export const searchDishes = (q: string) =>
+  api<SearchResponse>(`/api/search?q=${encodeURIComponent(q)}`);
+export const getRecommendations = (token: string) =>
+  api<RecommendationsResponse>('/api/recommendations', token);
+
 export function useLive(token: string | null, campus: CampusGeoJSON | null) {
   const [snapshot, setSnapshot] = useState<LiveSnapshot | null>(null);
   const [connected, setConnected] = useState(false);
@@ -49,7 +69,7 @@ export function useLive(token: string | null, campus: CampusGeoJSON | null) {
   const campusRouter = useMemo(() => campus ? createCampusRouter(campus) : null, [campus]);
 
   const applyLocation = useCallback((current: LiveSnapshot, message: RiderLocationMessage): LiveSnapshot => {
-    const rawPosition: [number, number] = [message.coordinates[1], message.coordinates[0]];
+    const rawPosition: [number, number] = [message.lon, message.lat];
     const activeOrder = current.orders.find((order) => order.id === message.order_id);
     const routeKey = activeOrder ? `${activeOrder.canteen}\u0000${activeOrder.destination}` : '';
     let routeCoordinates = routeKey ? routeCacheRef.current.get(routeKey) : undefined;
@@ -71,6 +91,8 @@ export function useLive(token: string | null, campus: CampusGeoJSON | null) {
     const remainingKm = routeCoordinates && projected
       ? Math.max(0, length(lineString(routeCoordinates), { units: 'kilometers' }) - projected.properties.location)
       : null;
+    const riderSpeed = current.riders.find((r) => r.id === message.rider_id)?.speed_kmh || 18;
+    const effectiveSpeed = Math.max(6, riderSpeed);
     return {
       ...current,
       riders: current.riders.map((rider) => rider.id === message.rider_id
@@ -80,7 +102,7 @@ export function useLive(token: string | null, campus: CampusGeoJSON | null) {
         ? {
           ...order,
           remaining_meters: Math.round(remainingKm * 1000),
-          travel_eta_sec: Math.round((remainingKm / 18) * 3600),
+          travel_eta_sec: Math.round((remainingKm / effectiveSpeed) * 3600),
         }
         : order),
     };
@@ -103,8 +125,8 @@ export function useLive(token: string | null, campus: CampusGeoJSON | null) {
   const sendLocation = useCallback((message: RiderLocationMessage) => {
     const socket = socketRef.current;
     const channel = channelRef.current;
-    if ((!socket || socket.readyState !== WebSocket.OPEN) && !channel) return false;
-    if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
+    if (!socket || socket.readyState !== WebSocket.OPEN) return false;
+    socket.send(JSON.stringify(message));
     channel?.postMessage(message);
     setSnapshot((current) => current ? applyLocation(current, message) : current);
     setLiveError('');
@@ -135,9 +157,10 @@ export function useLive(token: string | null, campus: CampusGeoJSON | null) {
           || message.type !== 'rider_location'
           || typeof message.rider_id !== 'string'
           || typeof message.order_id !== 'string'
-          || !Array.isArray(message.coordinates)
-          || message.coordinates.length !== 2
-          || message.coordinates.some((value) => typeof value !== 'number' || !Number.isFinite(value))
+          || typeof message.lat !== 'number'
+          || !Number.isFinite(message.lat)
+          || typeof message.lon !== 'number'
+          || !Number.isFinite(message.lon)
           || (message.source !== 'gps' && message.source !== 'simulation')
         ) return;
         setSnapshot((current) => current ? applyLocation(current, message as RiderLocationMessage) : current);
@@ -154,8 +177,9 @@ export function useLive(token: string | null, campus: CampusGeoJSON | null) {
       socket.onopen = () => { setConnected(true); setLiveError(''); };
       socket.onmessage = (event) => {
         try {
-          const message = JSON.parse(event.data) as LiveSnapshot;
+          const message = JSON.parse(event.data) as LiveSnapshot | { type: 'location_error'; detail?: string };
           if (message.type === 'live') setSnapshot(mergeFreshLocations(message));
+          else if (message.type === 'location_error' && message.detail) setLiveError(message.detail);
         } catch { /* Ignore malformed telemetry frames. */ }
       };
       socket.onclose = () => {
@@ -198,6 +222,7 @@ export const bulkMenuAvailability = (token: string, canteen: string, available: 
   });
 export const getOrders = (token: string) => api<Order[]>('/api/orders', token);
 export const getCampusMap = (token: string) => api<CampusMapData>('/api/campus/map', token);
+export const getCampusLocations = () => api<CampusLocations>('/api/campus/locations');
 export async function getAmritaCampusMap(): Promise<CampusGeoJSON> {
   const response = await fetch('/amrita_campus.geojson');
   if (!response.ok) throw new Error(`Could not load Amrita campus GeoJSON (${response.status})`);

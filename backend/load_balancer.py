@@ -5,9 +5,19 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+from campus_map import CANTEENS, CENTER, DESTINATIONS
+
+
+def _lnglat_to_xy(lng: float, lat: float) -> tuple[float, float]:
+    lat0, lng0 = CENTER
+    x = round((lng - lng0) * 111_320 * math.cos(math.radians(lat0)), 1)
+    y = round((lat - lat0) * 111_320, 1)
+    return (x, y)
+
+
 # 2D Campus Coordinate Grid (meters relative to Ettimadai campus center 10.9027N, 76.9006E)
-# Derived consistently from campus_map.py CANTEENS & DESTINATIONS coordinates.
-CAMPUS_COORDS_XY: dict[str, tuple[float, float]] = {
+# Preserves calibrated core anchors while deriving all remaining GeoJSON landmarks.
+_BASE_COORDS_XY: dict[str, tuple[float, float]] = {
     # 3 Campus Canteens
     "Main Canteen": (65.0, -22.0),
     "MC": (65.0, -22.0),
@@ -15,7 +25,7 @@ CAMPUS_COORDS_XY: dict[str, tuple[float, float]] = {
     "IT": (-87.0, 100.0),
     "MBA Canteen": (175.0, -100.0),
     "MBA": (175.0, -100.0),
-    # Hostel Gates & Campus Landmarks
+    # Core Hostel Gates & Landmarks
     "Amritam Gate": (426.0, -211.0),
     "Vasishta Gate": (-295.0, -11.0),
     "Ganga Gate": (-229.0, -89.0),
@@ -27,6 +37,12 @@ CAMPUS_COORDS_XY: dict[str, tuple[float, float]] = {
     "Gargi Bhavanam": (218.0, 233.0),
     "Academic Block 1 (AB1)": (0.0, 22.0),
     "Academic Block 3 (AB3)": (-131.0, 155.0),
+}
+
+CAMPUS_COORDS_XY: dict[str, tuple[float, float]] = {
+    **{name: _lnglat_to_xy(lng, lat) for name, (lng, lat) in DESTINATIONS.items()},
+    **{name: _lnglat_to_xy(lng, lat) for name, (lng, lat) in CANTEENS.items()},
+    **_BASE_COORDS_XY,
 }
 
 CANTEEN_ALIASES: dict[str, str] = {
@@ -137,20 +153,8 @@ def compute_delivery_time_estimate(
 
 
 def build_distance_matrix() -> dict[str, Any]:
-    canteens = ["Main Canteen", "IT Canteen", "MBA Canteen"]
-    gates = [
-        "Amritam Gate",
-        "Vasishta Gate",
-        "Ganga Gate",
-        "Yagnavalkya Gate",
-        "Agasthya Bhavanam",
-        "Vasishta Bhavanam",
-        "Yagnavalkya Bhavanam",
-        "Mythreyi Bhavanam",
-        "Gargi Bhavanam",
-        "Academic Block 1 (AB1)",
-        "Academic Block 3 (AB3)",
-    ]
+    canteens = list(CANTEENS.keys())
+    gates = list(DESTINATIONS.keys())
     matrix: dict[str, dict[str, dict[str, float]]] = {}
     for canteen in canteens:
         c_xy = resolve_coord(canteen)

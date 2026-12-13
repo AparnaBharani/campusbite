@@ -41,15 +41,16 @@ def _serialize_order_row(row: dict[str, Any], items: list[dict[str, Any]]) -> di
         "rider_status": row.get("rider_status"),
         "rider_accepted": bool(row.get("rider_accepted")),
         "rider_requested_at": row.get("rider_requested_at"),
+        "canteen_confirmed": bool(row.get("canteen_confirmed")),
         "prep_minutes": row.get("prep_minutes", 6),
         "prep_duration_sec": row.get("prep_duration_sec", 360),
         "prep_remaining_sec": 0,
         "prep_started_at": row.get("prep_started_at"),
-        "ready_for_pickup": False,
-        "batch_id": None,
-        "batch_size": 1,
-        "batched_with": [],
-        "delivery_slot": None,
+        "ready_for_pickup": bool(row.get("ready_for_pickup")),
+        "batch_id": row.get("batch_id"),
+        "batch_size": int(row.get("batch_size") or 1),
+        "batched_with": list(row.get("batched_with") or []),
+        "delivery_slot": row.get("delivery_slot"),
         "jit_state": None,
         "jit_hold_min": 0.0,
         "estimated_delivery_min": 0.0,
@@ -199,13 +200,15 @@ def db_insert_order(order: dict[str, Any]) -> None:
                     payment_status, paid_to, payment_gateway, payment_method, payment_app,
                     payment_id, payment_utr, payment_note, gateway_order_id, upi_id, payment_mode,
                     otp, rider_id, rider_name, rider_status, rider_accepted, rider_requested_at,
-                    prep_minutes, prep_duration_sec, prep_started_at, road_distance_m
+                    prep_minutes, prep_duration_sec, prep_started_at, road_distance_m, canteen_confirmed,
+                    ready_for_pickup, batch_id, batch_size, batched_with, delivery_slot
                 ) VALUES (
                     %(id)s, %(student)s, %(canteen)s, %(destination)s, %(total)s, %(status)s, %(cancel_reason)s,
                     %(payment_status)s, %(paid_to)s, %(payment_gateway)s, %(payment_method)s, %(payment_app)s,
                     %(payment_id)s, %(payment_utr)s, %(payment_note)s, %(gateway_order_id)s, %(upi_id)s, %(payment_mode)s,
                     %(otp)s, %(rider_id)s, %(rider_name)s, %(rider_status)s, %(rider_accepted)s, %(rider_requested_at)s,
-                    %(prep_minutes)s, %(prep_duration_sec)s, %(prep_started_at)s, %(road_distance_m)s
+                    %(prep_minutes)s, %(prep_duration_sec)s, %(prep_started_at)s, %(road_distance_m)s, %(canteen_confirmed)s,
+                    %(ready_for_pickup)s, %(batch_id)s, %(batch_size)s, %(batched_with)s, %(delivery_slot)s
                 )
                 """,
                 order,
@@ -256,6 +259,12 @@ def db_update_order(order: dict[str, Any], *, event: dict[str, Any] | None = Non
                     prep_minutes = %(prep_minutes)s,
                     prep_duration_sec = %(prep_duration_sec)s,
                     prep_started_at = %(prep_started_at)s,
+                    canteen_confirmed = %(canteen_confirmed)s,
+                    ready_for_pickup = %(ready_for_pickup)s,
+                    batch_id = %(batch_id)s,
+                    batch_size = %(batch_size)s,
+                    batched_with = %(batched_with)s,
+                    delivery_slot = %(delivery_slot)s,
                     road_distance_m = %(road_distance_m)s,
                     updated_at = now()
                 WHERE id = %(id)s
@@ -411,3 +420,35 @@ def db_get_stats(
         **counts,
         "capacity_target": "9,000+ users (PostgreSQL indexed + connection pooled)",
     }
+
+
+def db_record_demand(items: list[dict[str, Any]]) -> None:
+    if not is_db_enabled() or not items:
+        return
+    with get_conn() as conn:
+        for item in items:
+            conn.execute(
+                "INSERT INTO demand_history (menu_item_id, occurred_at, quantity, source) VALUES (%s, now(), %s, 'order')",
+                (int(item["item_id"]), int(item["quantity"])),
+            )
+        conn.execute("DELETE FROM demand_history WHERE occurred_at < now() - interval '28 days'")
+        conn.commit()
+
+
+def db_fetch_demand_history(student_credential: str) -> tuple[list[dict[str, Any]], set[int]]:
+    if not is_db_enabled():
+        return [], set()
+    with get_conn() as conn:
+        history_rows = conn.execute(
+            "SELECT menu_item_id, occurred_at, quantity FROM demand_history WHERE occurred_at >= now() - interval '28 days'"
+        ).fetchall()
+        pref_rows = conn.execute(
+            """
+            SELECT DISTINCT oi.item_id
+            FROM orders o
+            JOIN order_items oi ON oi.order_id = o.id
+            WHERE o.student = %s AND o.created_at >= now() - interval '180 days'
+            """,
+            (student_credential,),
+        ).fetchall()
+    return [dict(r) for r in history_rows], {int(r["item_id"]) for r in pref_rows}

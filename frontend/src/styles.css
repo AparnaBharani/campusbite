@@ -2,28 +2,49 @@
 @tailwind components;
 @tailwind utilities;
 
-:root { font-family: Inter, ui-sans-serif, system-ui, sans-serif; color: #202124; background: #fff; font-synthesis: none; text-rendering: optimizeLegibility; }
+:root {
+  font-family: Inter, ui-sans-serif, system-ui, sans-serif;
+  color: #02060c;
+  background: #ffffff;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+}
 * { box-sizing: border-box; }
-body { margin: 0; min-width: 320px; min-height: 100vh; }
+body { margin: 0; min-width: 320px; min-height: 100vh; background: #ffffff; color: #02060c; }
 button, input, select { font: inherit; }
 button { cursor: pointer; }
-.map-shell { position: relative; height: min(68vh, 670px); min-height: 370px; overflow: hidden; border-radius: 20px; background: #eef1ed; }
+.no-scrollbar::-webkit-scrollbar { display: none; }
+.no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+
+.map-shell { position: relative; height: min(68vh, 640px); min-height: 370px; overflow: hidden; border-radius: 20px; background: #eef1ed; border: 1px solid rgba(2, 6, 12, 0.08); }
 .map-canvas { position: absolute; inset: 0; }
 .rider-marker { display: flex; align-items: center; gap: 5px; padding: 4px 8px 4px 5px; color: #202124; background: #fff; border: 1px solid rgba(32,33,36,.12); border-radius: 999px; box-shadow: 0 3px 12px rgba(32,33,36,.18); white-space: nowrap; font: 700 11px Inter, sans-serif; }
-.rider-marker-icon { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 50%; color: #fff; background: #fc8019; font-size: 14px; }
-.rider-marker-status { color: #697386; font-size: 9px; font-weight: 700; text-transform: uppercase; }
-.scooty-marker { position:relative; display:grid; width:58px; height:58px; place-items:center; cursor:pointer; }
-.scooty-halo { position:absolute; inset:2px; border:2px solid rgba(252,128,25,.48); border-radius:50%; opacity:.65; }
-.scooty-marker-ravi .scooty-halo { animation:scooty-pulse 1.7s ease-out infinite; }
-.scooty-icon { position:relative; z-index:1; display:grid; width:46px; height:46px; place-items:center; border:2px solid #fff; border-radius:50%; background:#334155; box-shadow:0 4px 12px rgba(15,23,42,.32); }
-.scooty-marker-ravi .scooty-icon { width:50px; height:50px; background:#FC8019; box-shadow:0 0 0 3px rgba(255,255,255,.95),0 0 18px rgba(252,128,25,.8),0 5px 14px rgba(15,23,42,.28); }
-.scooty-icon svg { width:42px; height:31px; overflow:visible; }
-.scooty-heading { position:absolute; z-index:2; top:-3px; left:calc(50% - 6px); width:0; height:0; border-right:6px solid transparent; border-bottom:11px solid #fff; border-left:6px solid transparent; filter:drop-shadow(0 1px 1px rgba(15,23,42,.5)); }
-.scooty-marker-ravi .scooty-heading { border-bottom-color:#FC8019; }
-.scooty-label { position:absolute; z-index:3; top:45px; left:50%; display:flex; align-items:center; gap:5px; width:max-content; padding:4px 7px; border:1px solid rgba(15,23,42,.1); border-radius:999px; background:#fff; box-shadow:0 3px 10px rgba(15,23,42,.18); color:#202124; font:800 10px/1 Inter,ui-sans-serif,sans-serif; white-space:nowrap; transform:translateX(-50%) rotate(var(--counter-rotation,0deg)); }
-.scooty-marker-ravi .scooty-name { color:#C95100; }
-.scooty-speed { color:#64748B; font-size:9px; font-weight:700; }
-.scooty-marker-active .scooty-label { border-color:#FC8019; }
-@keyframes scooty-pulse { 0% { transform:scale(.82); opacity:.8; } 75%,100% { transform:scale(1.32); opacity:0; } }
+.rider-marker-icon { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 50%; color: #fff; background: #ff5200; font-size: 14px; }
+.rider-marker-status { color: #686b78; font-size: 9px; font-weight: 700; text-transform: uppercase; }
+.maplibregl-marker.scooty-marker { position: absolute; top: 0; left: 0; display: grid; width: 60px; height: 60px; place-items: center; cursor: pointer; pointer-events: auto; }
+.scooty-halo { position: absolute; inset: 2px; border: 2px solid rgba(255,82,0,.48); border-radius: 50%; opacity: .65; pointer-events: none; }
+.scooty-marker-assigned .scooty-halo,
+.scooty-marker-ravi .scooty-halo { animation: scooty-pulse 1.5s ease-out infinite; }
+.scooty-heading-ring { position: absolute; inset: 0; pointer-events: none; transition: transform 140ms linear; }
+.scooty-heading { position: absolute; z-index: 2; top: -4px; left: calc(50% - 6px); width: 0; height: 0; border-right: 6px solid transparent; border-bottom: 11px solid #3d4152; border-left: 6px solid transparent; filter: drop-shadow(0 1px 1px rgba(15,23,42,.45)); }
+.scooty-marker-assigned .scooty-heading,
+.scooty-marker-active .scooty-heading { border-bottom-color: #ff5200; }
+.scooty-icon { position: relative; z-index: 1; display: grid; width: 44px; height: 44px; place-items: center; border: 2px solid #fff; border-radius: 50%; background: #3d4152; box-shadow: 0 4px 12px rgba(2,6,12,.32); transition: transform 150ms ease, background-color 200ms ease; }
+.scooty-marker-assigned .scooty-icon,
+.scooty-marker-active .scooty-icon { width: 48px; height: 48px; background: #ff5200; box-shadow: 0 0 0 3px rgba(255,255,255,.95), 0 0 18px rgba(255,82,0,.78), 0 5px 14px rgba(2,6,12,.28); }
+.scooty-marker-moving .scooty-icon { animation: scooty-ride 0.55s ease-in-out infinite alternate; }
+.scooty-icon svg { width: 34px; height: 26px; overflow: visible; transition: transform 150ms ease; }
+.scooty-marker-flip .scooty-icon svg { transform: scaleX(-1); }
+.scooty-label { position: absolute; z-index: 3; top: 50px; left: 50%; display: flex; align-items: center; gap: 5px; width: max-content; padding: 3px 8px; border: 1px solid rgba(2,6,12,.12); border-radius: 999px; background: #fff; box-shadow: 0 3px 10px rgba(2,6,12,.18); color: #02060c; font: 800 10px/1 Inter, ui-sans-serif, sans-serif; white-space: nowrap; transform: translateX(-50%); }
+.scooty-marker-assigned .scooty-name { color: #ff5200; }
+.scooty-speed { color: #1ba672; font-size: 9px; font-weight: 800; }
+.scooty-marker-stopped .scooty-speed { color: #686b78; }
+.scooty-marker-active .scooty-label,
+.scooty-marker-assigned .scooty-label { border-color: #ff5200; }
+.campus-pin { display: inline-flex; align-items: center; gap: 4px; padding: 4px 9px; border-radius: 999px; font: 800 10px/1 Inter, ui-sans-serif, sans-serif; color: #fff; box-shadow: 0 4px 12px rgba(2,6,12,.25); border: 2px solid #fff; white-space: nowrap; }
+.campus-pin-pickup { background: #1ba672; }
+.campus-pin-dropoff { background: #02060c; }
+@keyframes scooty-pulse { 0% { transform: scale(.82); opacity: .85; } 75%, 100% { transform: scale(1.36); opacity: 0; } }
+@keyframes scooty-ride { 0% { transform: translateY(0px) rotate(-1.5deg); } 100% { transform: translateY(-2.5px) rotate(1.5deg); } }
 .maplibregl-ctrl-attrib { font-size: 9px !important; }
 @media (max-width: 640px) { .map-shell { min-height: 300px; height: 48vh; border-radius: 14px; } }
