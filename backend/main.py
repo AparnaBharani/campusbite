@@ -65,11 +65,19 @@ from models import (
     ScaleUsersRequest,
     SetPasswordRequest,
     SimulateDropRequest,
+    SubmitReviewRequest,
     SubmitUtrRequest,
     UpdateMenuItemRequest,
     VerifyEmailOtpRequest,
     VerifyOtpRequest,
     VerifyPaymentRequest,
+)
+from offers import (
+    DELIVERY_FEE_INR,
+    OFFERS_CATALOG,
+    PREORDER_MIN_SUBTOTAL,
+    PREORDER_SLOTS,
+    evaluate_offer,
 )
 from payments import (
     create_gateway_order,
@@ -96,6 +104,7 @@ from redis_cache import (
 from search_engine import search_menu_items
 from store import (
     db_bulk_menu_availability,
+    db_count_student_prior_orders,
     db_delete_menu_item,
     db_fetch_demand_history,
     db_fetch_order,
@@ -250,6 +259,9 @@ def auto_progress_demo_orders() -> list[dict[str, Any]]:
     for order in list(orders.values()):
         if order["status"] == OrderStatus.PREPARING.value and order.get("payment_status") == "PAID" and not order.get("rider_id"):
             if auto_dispatch_enabled and order.get("auto_dispatch_eligible", True):
+                if order.get("is_preorder") and not order.get("ready_for_pickup"):
+                    order["jit_state"] = f"Preorder Hold · {order.get('preorder_slot') or 'Scheduled'}"
+                    continue
                 jit = compute_jit_status(order, dispatcher.riders, now=now)
                 if jit["ready_for_dispatch"]:
                     assigned = _assign_orders_with_bipartite([order])
@@ -741,6 +753,27 @@ async def get_campus_locations() -> dict[str, Any]:
     }
 
 
+@app.get("/api/offers")
+async def get_offers(account: Account = Depends(current_account)) -> dict[str, Any]:
+    prior_count = (
+        await run_db(db_count_student_prior_orders, account.credential)
+        if is_db_enabled()
+        else sum(
+            1
+            for o in orders.values()
+            if o["student"] == account.credential and o["status"] != OrderStatus.CANCELLED.value
+        )
+    )
+    return {
+        "offers": list(OFFERS_CATALOG),
+        "delivery_fee": DELIVERY_FEE_INR,
+        "preorder_min_subtotal": PREORDER_MIN_SUBTOTAL,
+        "preorder_slots": list(PREORDER_SLOTS),
+        "prior_orders_count": prior_count,
+        "first_order_eligible": prior_count == 0,
+    }
+
+
 @app.get("/api/orders")
 async def get_orders(account: Account = Depends(current_account)) -> list[dict[str, Any]]:
     if not is_db_enabled():
@@ -787,9 +820,41 @@ async def create_order(body: CreateOrderRequest, account: Account = Depends(requ
         (int(catalog[item["item_id"]].get("prep_minutes") or MENU_PREP_MINUTES.get(item["item_id"], 4)) for item in selected),
         default=4,
     )
+    subtotal = sum(item["quantity"] * item["unit_price"] for item in selected)
+    preorder_slot: str | None = None
+    if body.is_preorder:
+        if subtotal <= PREORDER_MIN_SUBTOTAL:
+            raise HTTPException(
+                422,
+                f"Preorder is available only for orders strictly above ₹{PREORDER_MIN_SUBTOTAL} (current item total ₹{subtotal})",
+            )
+        chosen_slot = (body.preorder_slot or "").strip() or PREORDER_SLOTS[0]
+        if chosen_slot not in PREORDER_SLOTS:
+            raise HTTPException(422, "Select a valid campus preorder window")
+        preorder_slot = chosen_slot
+
+    prior_count = (
+        await run_db(db_count_student_prior_orders, account.credential)
+        if is_db_enabled()
+        else sum(
+            1
+            for o in orders.values()
+            if o["student"] == account.credential and o["status"] != OrderStatus.CANCELLED.value
+        )
+    )
+    offer_eval = evaluate_offer(body.coupon_code, subtotal, DELIVERY_FEE_INR, prior_orders_count=prior_count)
+    if not offer_eval["valid"]:
+        raise HTTPException(422, offer_eval["message"])
+
+    discount_amount = int(offer_eval["discount_amount"])
+    applied_coupon = offer_eval["code"]
+    total = max(1, subtotal + DELIVERY_FEE_INR - discount_amount)
+
     order = {"id": str(uuid4())[:8].upper(), "student": account.credential, "canteen": body.canteen,
              "destination": body.destination, "items": selected,
-             "total": sum(item["quantity"] * item["unit_price"] for item in selected) + 25,
+             "subtotal": subtotal, "discount_amount": discount_amount, "coupon_code": applied_coupon,
+             "is_preorder": body.is_preorder, "preorder_slot": preorder_slot,
+             "total": total,
              "status": OrderStatus.PLACED.value, "cancel_reason": None, "payment_status": "UNPAID",
              "paid_to": None, "payment_gateway": None, "payment_method": None, "payment_app": None,
              "payment_id": None, "payment_utr": None, "payment_note": None,
@@ -929,6 +994,16 @@ def _dispatch_paid_order(order: dict[str, Any], *, fast_demo: bool = False) -> N
     order["jit_state"] = jit["jit_badge"]
     order["jit_hold_min"] = jit["jit_hold_min"]
     order["estimated_delivery_min"] = jit["estimated_delivery_min"]
+
+    if order.get("is_preorder") and not order.get("ready_for_pickup"):
+        order["jit_state"] = f"Preorder Hold · {order.get('preorder_slot') or 'Scheduled'}"
+        order.update(status=OrderStatus.PREPARING.value)
+        dispatcher.emit_event(
+            "JITHold",
+            f"Preorder #{order['id']} scheduled for {order.get('preorder_slot')} — held until canteen marks Ready",
+            order_id=order["id"],
+        )
+        return
 
     if jit["ready_for_dispatch"]:
         assigned = _assign_orders_with_bipartite([order])

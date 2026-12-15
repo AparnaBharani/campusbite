@@ -5,6 +5,7 @@ import {
   getCampusLocations,
   getDispatchUtilization,
   getMenu,
+  getOffers,
   getPaymentConfig,
   getRecommendations,
   searchDishes,
@@ -18,6 +19,7 @@ import type {
   FleetUtilization,
   LiveSnapshot,
   MenuItem,
+  OfferItem,
   Order,
   PaymentConfigInfo,
   PaymentOrderSession,
@@ -125,6 +127,18 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
   const [deliverySlot, setDeliverySlot] = useState<string>('SLOT_NOW');
   const [selectedUpiOption, setSelectedUpiOption] = useState<string>('Google Pay');
   const [customUpiId, setCustomUpiId] = useState('');
+  const [offers, setOffers] = useState<OfferItem[]>([]);
+  const [preorderMinSubtotal, setPreorderMinSubtotal] = useState(200);
+  const [preorderSlots, setPreorderSlots] = useState<string[]>([
+    '12:30 PM – 1:00 PM (Lunch Break)',
+    '4:15 PM – 4:45 PM (Evening Tea)',
+    '7:30 PM – 8:00 PM (Hostel Dinner)',
+    '9:00 PM – 9:30 PM (Night Canteen)',
+  ]);
+  const [firstOrderEligible, setFirstOrderEligible] = useState(true);
+  const [selectedCoupon, setSelectedCoupon] = useState('');
+  const [isPreorder, setIsPreorder] = useState(false);
+  const [preorderSlot, setPreorderSlot] = useState('12:30 PM – 1:00 PM (Lunch Break)');
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const mindScrollRef = useRef<HTMLDivElement>(null);
   const prevOrderStatusRef = useRef<Record<string, string>>({});
@@ -154,6 +168,20 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
       .catch(() => {});
   }, []);
   useEffect(() => { if (live?.menu) setMenu(live.menu); }, [live?.menu]);
+  useEffect(() => {
+    getOffers(session.token)
+      .then((res) => {
+        setOffers(res.offers ?? []);
+        setPreorderMinSubtotal(res.preorder_min_subtotal ?? 200);
+        if (res.preorder_slots?.length) {
+          setPreorderSlots(res.preorder_slots);
+          setPreorderSlot((curr) => (res.preorder_slots.includes(curr) ? curr : res.preorder_slots[0]));
+        }
+        setFirstOrderEligible(res.first_order_eligible);
+      })
+      .catch(() => {});
+  }, [session.token, orders.length]);
+
   useEffect(() => { getPaymentConfig(session.token).then(setPaymentConfig).catch(() => {}); }, [session.token]);
   useEffect(() => { getDispatchUtilization(session.token).then(setUtilization).catch(() => {}); }, [session.token, orders.length, live?.timestamp]);
 
@@ -344,7 +372,31 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
   const canteenAvailableItems = useMemo(() => menu.filter((item) => item.canteen === canteen && item.available), [menu, canteen]);
   const count = Object.values(cart).reduce((sum, quantity) => sum + quantity, 0);
   const subtotal = canteenAvailableItems.reduce((sum, item) => sum + item.price * (cart[item.id] ?? 0), 0);
-  const total = subtotal + (count ? 25 : 0);
+  const preorderUnlocked = subtotal > preorderMinSubtotal;
+
+  const couponStatus = useMemo(() => {
+    if (!selectedCoupon) return { valid: true, discount: 0, note: '' };
+    const offer = offers.find((o) => o.code === selectedCoupon);
+    if (!offer) return { valid: false, discount: 0, note: 'Invalid coupon' };
+    if (offer.first_order_only && !firstOrderEligible) {
+      return { valid: false, discount: 0, note: 'Valid only on your first order' };
+    }
+    if (subtotal < offer.min_subtotal) {
+      return { valid: false, discount: 0, note: `Add ₹${offer.min_subtotal - subtotal} more to unlock ${offer.code}` };
+    }
+    const deliveryFee = count ? 25 : 0;
+    const raw =
+      offer.discount_type === 'flat_delivery'
+        ? Math.min(deliveryFee, offer.discount_value)
+        : offer.discount_type === 'percent'
+          ? Math.min(offer.max_discount, Math.round((subtotal * offer.discount_value) / 100))
+          : Math.min(subtotal, offer.discount_value);
+    const discount = Math.max(0, Math.min(raw, subtotal + deliveryFee - 1));
+    return { valid: true, discount, note: `Saved ₹${discount} with ${offer.code}` };
+  }, [selectedCoupon, offers, firstOrderEligible, subtotal, count]);
+
+  const discountAmount = count && couponStatus.valid ? couponStatus.discount : 0;
+  const total = count ? Math.max(1, subtotal + 25 - discountAmount) : 0;
 
   function addItemAcrossCanteens(targetItem: MenuItem) {
     if (targetItem.canteen !== canteen) {
@@ -366,10 +418,15 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
         canteen,
         destination,
         delivery_slot: utilization?.peak_surge_active ? deliverySlot : null,
+        coupon_code: couponStatus.valid && selectedCoupon ? selectedCoupon : null,
+        is_preorder: preorderUnlocked && isPreorder,
+        preorder_slot: preorderUnlocked && isPreorder ? preorderSlot : null,
         items: Object.entries(cart).filter(([, quantity]) => quantity > 0).map(([item_id, quantity]) => ({ item_id: Number(item_id), quantity })),
       }),
     });
     setCart({});
+    setSelectedCoupon('');
+    setIsPreorder(false);
     await onRefresh();
     return order;
   }
@@ -687,7 +744,74 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
           </div>
         </section>
 
-        {/* Section 3: Swiggy "Top canteen chains on campus" Cards */}
+        {/* Section 3: Swiggy Deals & Campus Offers */}
+        {offers.length > 0 && (
+          <section className="mt-7 border-b border-slate-200/80 pb-7">
+            <div className="flex flex-wrap items-end justify-between gap-2">
+              <div>
+                <div className="text-[10px] font-extrabold uppercase tracking-[.16em] text-swiggy-orange">
+                  Deals &amp; Campus Coupons
+                </div>
+                <h2 className="font-display text-xl font-extrabold tracking-tight text-swiggy-ink sm:text-2xl">
+                  Offers for you
+                </h2>
+              </div>
+              <span className="text-xs font-semibold text-swiggy-slate">Tap an offer to apply in your cart · Preorder unlocks above ₹{preorderMinSubtotal}</span>
+            </div>
+            <div className="no-scrollbar mt-4 flex gap-3.5 overflow-x-auto pb-1">
+              {offers.map((offer) => {
+                const applied = selectedCoupon === offer.code;
+                const ineligibleFirst = offer.first_order_only && !firstOrderEligible;
+                return (
+                  <div
+                    key={offer.code}
+                    className={`flex w-64 shrink-0 flex-col justify-between rounded-2xl border p-4 shadow-card transition ${
+                      applied
+                        ? 'border-swiggy-green bg-emerald-50/70'
+                        : 'border-slate-200/80 bg-white hover:border-orange-200'
+                    }`}
+                  >
+                    <div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="rounded-md bg-orange-100 px-2 py-0.5 text-[10px] font-extrabold text-swiggy-orange">
+                          {offer.badge}
+                        </span>
+                        <span className="font-mono text-xs font-extrabold text-swiggy-ink">{offer.code}</span>
+                      </div>
+                      <h3 className="mt-2.5 text-sm font-extrabold text-swiggy-ink">{offer.title}</h3>
+                      <p className="mt-1 text-[11px] text-swiggy-slate">{offer.subtitle}</p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={ineligibleFirst}
+                      onClick={() => {
+                        setSelectedCoupon((curr) => (curr === offer.code ? '' : offer.code));
+                        setToasts((t) => [
+                          {
+                            id: `off-${offer.code}-${Date.now()}`,
+                            title: applied ? `Removed ${offer.code}` : `Selected ${offer.code}`,
+                            message: applied ? 'Coupon removed from cart.' : offer.subtitle,
+                            tone: applied ? 'info' : 'success',
+                          },
+                          ...t.slice(0, 3),
+                        ]);
+                      }}
+                      className={`mt-3 w-full rounded-xl py-2 text-xs font-extrabold transition disabled:cursor-not-allowed disabled:opacity-45 ${
+                        applied
+                          ? 'bg-swiggy-green text-white'
+                          : 'border border-orange-200 bg-orange-50 text-swiggy-orange hover:bg-orange-100'
+                      }`}
+                    >
+                      {ineligibleFirst ? 'Already used 1st order' : applied ? '✓ Applied' : `Apply ${offer.code}`}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        )}
+
+        {/* Section 3B: Swiggy "Top canteen chains on campus" Cards */}
         <section className="mt-7 border-b border-slate-200/80 pb-8">
           <div className="flex flex-wrap items-end justify-between gap-2">
             <div>
@@ -1034,6 +1158,90 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
                 </div>
               )}
 
+              {/* Offers Picker inside Cart */}
+              {offers.length > 0 && (
+                <div className="mt-4 rounded-xl border border-orange-100 bg-orange-50/50 p-3">
+                  <div className="flex items-center justify-between text-[10px] font-extrabold uppercase tracking-wider text-swiggy-orange">
+                    <span>Apply Offer / Coupon</span>
+                    {selectedCoupon && (
+                      <button
+                        type="button"
+                        onClick={() => setSelectedCoupon('')}
+                        className="text-swiggy-charcoal underline"
+                      >
+                        Remove
+                      </button>
+                    )}
+                  </div>
+                  <select
+                    aria-label="Select offer coupon"
+                    value={selectedCoupon}
+                    onChange={(e) => setSelectedCoupon(e.target.value)}
+                    className="mt-1.5 w-full rounded-xl border border-orange-200 bg-white px-3 py-2 text-xs font-bold text-swiggy-ink outline-none focus:border-swiggy-orange"
+                  >
+                    <option value="">No coupon selected</option>
+                    {offers.map((offer) => (
+                      <option
+                        key={offer.code}
+                        value={offer.code}
+                        disabled={offer.first_order_only && !firstOrderEligible}
+                      >
+                        {offer.code} — {offer.title} (min ₹{offer.min_subtotal})
+                      </option>
+                    ))}
+                  </select>
+                  {selectedCoupon && couponStatus.note && (
+                    <div className={`mt-1.5 text-[11px] font-bold ${couponStatus.valid ? 'text-swiggy-green' : 'text-amber-800'}`}>
+                      {couponStatus.valid ? '✓ ' : '⚠ '}{couponStatus.note}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Preorder Option (> ₹200) */}
+              <div className={`mt-3 rounded-xl border p-3 ${preorderUnlocked ? 'border-indigo-200 bg-indigo-50/60' : 'border-slate-200 bg-slate-50/80'}`}>
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="text-[11px] font-extrabold text-swiggy-ink">
+                      Preorder Schedule {preorderUnlocked ? '✓ Unlocked' : `(Orders > ₹${preorderMinSubtotal})`}
+                    </div>
+                    <p className="text-[10px] text-swiggy-slate">
+                      {preorderUnlocked
+                        ? 'Reserve a campus break window for your bulk order.'
+                        : `Add ₹${Math.max(1, preorderMinSubtotal + 1 - subtotal)} more to unlock scheduled preorder.`}
+                    </p>
+                  </div>
+                  <input
+                    type="checkbox"
+                    aria-label="Enable preorder for orders above 200 rupees"
+                    disabled={!preorderUnlocked}
+                    checked={preorderUnlocked && isPreorder}
+                    onChange={(e) => setIsPreorder(e.target.checked)}
+                    className="h-4 w-4 accent-indigo-600 disabled:opacity-40"
+                  />
+                </div>
+                {!preorderUnlocked && (
+                  <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
+                    <div
+                      className="h-full bg-swiggy-orange transition-all"
+                      style={{ width: `${Math.min(100, Math.round((subtotal / (preorderMinSubtotal + 1)) * 100))}%` }}
+                    />
+                  </div>
+                )}
+                {preorderUnlocked && isPreorder && (
+                  <select
+                    aria-label="Preorder delivery slot"
+                    value={preorderSlot}
+                    onChange={(e) => setPreorderSlot(e.target.value)}
+                    className="mt-2 w-full rounded-xl border border-indigo-200 bg-white px-3 py-2 text-xs font-bold text-indigo-950 outline-none"
+                  >
+                    {preorderSlots.map((slot) => (
+                      <option key={slot} value={slot}>{slot}</option>
+                    ))}
+                  </select>
+                )}
+              </div>
+
               <div className="mt-4 space-y-2 border-t border-dashed border-slate-200 pt-3 text-xs">
                 <div className="text-[10px] font-extrabold uppercase tracking-wider text-swiggy-slate">Bill Details</div>
                 <div className="flex justify-between text-swiggy-charcoal">
@@ -1044,6 +1252,12 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
                   <span>Campus Delivery Fee</span>
                   <span>₹{count ? 25 : 0}</span>
                 </div>
+                {discountAmount > 0 && (
+                  <div className="flex justify-between font-bold text-swiggy-green">
+                    <span>Offer Discount ({selectedCoupon})</span>
+                    <span>−₹{discountAmount}</span>
+                  </div>
+                )}
                 <div className="flex justify-between border-t border-slate-200 pt-2 text-sm font-extrabold text-swiggy-ink">
                   <span>To Pay</span>
                   <span>₹{total}</span>

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { length, lineString, nearestPointOnLine, point } from '@turf/turf';
 import { createCampusRouter } from './campusRouting';
-import type { AdminStats, CampusGeoJSON, CampusLocations, CampusMapData, CostMatrixRow, DispatchState, FleetUtilization, LiveSnapshot, MenuItem, Order, PaymentConfigInfo, PaymentOrderSession, RecommendationsResponse, RiderLocationMessage, SearchResponse, Session, SmtpStatus, SubmitUtrPayload, VerifyPaymentPayload } from './types';
+import type { AdminStats, CampusGeoJSON, CampusLocations, CampusMapData, CostMatrixRow, DeliveryReview, DispatchState, FleetUtilization, LiveSnapshot, MenuItem, OffersResponse, Order, PaymentConfigInfo, PaymentOrderSession, RecommendationsResponse, RiderLocationMessage, SearchResponse, Session, SmtpStatus, SubmitUtrPayload, VerifyPaymentPayload } from './types';
 
 const API_BASE = (import.meta.env.VITE_API_URL as string | undefined)?.replace(/\/$/, '') ?? '';
 
@@ -57,6 +57,16 @@ export const searchDishes = (q: string) =>
   api<SearchResponse>(`/api/search?q=${encodeURIComponent(q)}`);
 export const getRecommendations = (token: string) =>
   api<RecommendationsResponse>('/api/recommendations', token);
+export const getOffers = (token: string) =>
+  api<OffersResponse>('/api/offers', token);
+export const submitOrderReview = (
+  token: string,
+  orderId: string,
+  payload: { food_rating: number; delivery_rating: number; tags: string[]; comment?: string },
+) => api<{ review: DeliveryReview; order: Order }>(`/api/orders/${orderId}/review`, token, {
+  method: 'POST',
+  body: JSON.stringify(payload),
+});
 
 export function useLive(token: string | null, campus: CampusGeoJSON | null) {
   const [snapshot, setSnapshot] = useState<LiveSnapshot | null>(null);

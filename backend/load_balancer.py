@@ -207,8 +207,14 @@ def compute_jit_status(order: dict[str, Any], riders: dict[str, RiderRuntime], n
     est_delivery_min = compute_delivery_time_estimate(
         assignment_delay_min, min_first_mile, remaining_prep_min, last_mile_min
     )
-    ready_to_dispatch = jit_hold_min <= 0.01
-    wait_label = max(1, math.ceil(jit_hold_min)) if not ready_to_dispatch else 0
+    preorder_held = bool(order.get("is_preorder")) and not bool(order.get("ready_for_pickup"))
+    ready_to_dispatch = (jit_hold_min <= 0.01) and not preorder_held
+    wait_label = max(1, math.ceil(jit_hold_min)) if jit_hold_min > 0.01 else 0
+    jit_badge = (
+        f"Preorder Hold · {order.get('preorder_slot') or 'Scheduled'}"
+        if preorder_held
+        else ("Ready for Dispatch" if ready_to_dispatch else f"JIT Hold (Wait {wait_label}m)")
+    )
     return {
         "order_id": order["id"],
         "remaining_prep_min": remaining_prep_min,
@@ -216,7 +222,7 @@ def compute_jit_status(order: dict[str, Any], riders: dict[str, RiderRuntime], n
         "last_mile_min": last_mile_min,
         "jit_hold_min": jit_hold_min,
         "ready_for_dispatch": ready_to_dispatch,
-        "jit_badge": "Ready for Dispatch" if ready_to_dispatch else f"JIT Hold (Wait {wait_label}m)",
+        "jit_badge": jit_badge,
         "estimated_delivery_min": est_delivery_min,
     }
 

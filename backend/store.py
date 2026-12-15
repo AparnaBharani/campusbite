@@ -21,6 +21,11 @@ def _serialize_order_row(row: dict[str, Any], items: list[dict[str, Any]]) -> di
         "canteen": row["canteen"],
         "destination": row["destination"],
         "items": items,
+        "subtotal": int(row.get("subtotal") or sum(i["quantity"] * i["unit_price"] for i in items)),
+        "discount_amount": int(row.get("discount_amount") or 0),
+        "coupon_code": row.get("coupon_code"),
+        "is_preorder": bool(row.get("is_preorder")),
+        "preorder_slot": row.get("preorder_slot"),
         "total": row["total"],
         "status": row["status"],
         "cancel_reason": row.get("cancel_reason"),
@@ -196,14 +201,16 @@ def db_insert_order(order: dict[str, Any]) -> None:
             conn.execute(
                 """
                 INSERT INTO orders (
-                    id, student, canteen, destination, total, status, cancel_reason,
+                    id, student, canteen, destination, total, subtotal, discount_amount, coupon_code,
+                    is_preorder, preorder_slot, status, cancel_reason,
                     payment_status, paid_to, payment_gateway, payment_method, payment_app,
                     payment_id, payment_utr, payment_note, gateway_order_id, upi_id, payment_mode,
                     otp, rider_id, rider_name, rider_status, rider_accepted, rider_requested_at,
                     prep_minutes, prep_duration_sec, prep_started_at, road_distance_m, canteen_confirmed,
                     ready_for_pickup, batch_id, batch_size, batched_with, delivery_slot
                 ) VALUES (
-                    %(id)s, %(student)s, %(canteen)s, %(destination)s, %(total)s, %(status)s, %(cancel_reason)s,
+                    %(id)s, %(student)s, %(canteen)s, %(destination)s, %(total)s, %(subtotal)s, %(discount_amount)s, %(coupon_code)s,
+                    %(is_preorder)s, %(preorder_slot)s, %(status)s, %(cancel_reason)s,
                     %(payment_status)s, %(paid_to)s, %(payment_gateway)s, %(payment_method)s, %(payment_app)s,
                     %(payment_id)s, %(payment_utr)s, %(payment_note)s, %(gateway_order_id)s, %(upi_id)s, %(payment_mode)s,
                     %(otp)s, %(rider_id)s, %(rider_name)s, %(rider_status)s, %(rider_accepted)s, %(rider_requested_at)s,
@@ -371,6 +378,17 @@ def db_fetch_order(order_id: str) -> dict[str, Any] | None:
             for i in items
         ],
     )
+
+
+def db_count_student_prior_orders(student: str) -> int:
+    if not is_db_enabled():
+        return 0
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM orders WHERE student = %s AND status <> 'CANCELLED'",
+            (student,),
+        ).fetchone()
+    return int((row or {}).get("cnt") or 0)
 
 
 def db_utr_exists(utr: str, exclude_order_id: str) -> bool:

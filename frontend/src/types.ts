@@ -5,8 +5,44 @@ export type CancelReason = 'Food Over' | 'Bad Weather - Cannot Deliver' | 'Deliv
 export interface Session { token: string; role: Role; name: string; credential: string; canteens: string[]; rider_id: string | null }
 export interface MenuItem { id: number; name: string; canteen: string; price: number; category: string; vegetarian: boolean; rating: number; available: boolean; prep_minutes?: number }
 export interface OrderItem { item_id: number; name: string; quantity: number; unit_price: number; vegetarian: boolean }
+export interface DeliveryReview {
+  order_id: string;
+  student: string;
+  canteen: string;
+  rider_id: string | null;
+  food_rating: number;
+  delivery_rating: number;
+  tags: string[];
+  comment: string | null;
+  created_at: string;
+}
+
+export interface OfferItem {
+  code: string;
+  title: string;
+  subtitle: string;
+  badge: string;
+  min_subtotal: number;
+  discount_type: 'flat_delivery' | 'flat' | 'percent';
+  discount_value: number;
+  max_discount: number;
+  first_order_only: boolean;
+}
+
+export interface OffersResponse {
+  offers: OfferItem[];
+  delivery_fee: number;
+  preorder_min_subtotal: number;
+  preorder_slots: string[];
+  prior_orders_count: number;
+  first_order_eligible: boolean;
+}
+
 export interface Order {
-  id: string; student: string; canteen: string; destination: string; items: OrderItem[]; total: number;
+  id: string; student: string; canteen: string; destination: string; items: OrderItem[];
+  subtotal?: number; discount_amount?: number; coupon_code?: string | null;
+  is_preorder?: boolean; preorder_slot?: string | null;
+  total: number;
   status: OrderStatus; cancel_reason: CancelReason | null; payment_status: 'UNPAID' | 'PENDING_VERIFICATION' | 'PAID'; paid_to: string | null;
   canteen_confirmed?: boolean;
   payment_gateway?: string | null; payment_method?: string | null; payment_app?: string | null;
@@ -19,6 +55,7 @@ export interface Order {
   ready_for_pickup?: boolean; batch_id?: string | null; batch_size?: number; batched_with?: string[];
   delivery_slot?: string | null; jit_state?: string | null; jit_hold_min?: number; estimated_delivery_min?: number;
   travel_eta_sec: number; total_eta_min: number; remaining_meters: number; pickup_remaining_meters: number; road_distance_m: number;
+  review?: DeliveryReview | null;
 }
 export interface PaymentOrderSession {
   mode: 'razorpay' | 'direct_upi' | 'sandbox';

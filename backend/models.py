@@ -85,12 +85,22 @@ class CreateOrderRequest(BaseModel):
     canteen: str
     items: list[OrderItemInput] = Field(min_length=1, max_length=20)
     destination: str
-    delivery_slot: str | None = Field(default=None, max_length=40)
+    delivery_slot: str | None = Field(default=None, max_length=64)
+    coupon_code: str | None = Field(default=None, max_length=32)
+    is_preorder: bool = False
+    preorder_slot: str | None = Field(default=None, max_length=64)
 
     @field_validator("canteen", "destination")
     @classmethod
     def strip_text(cls, value: str) -> str:
         return value.strip()
+
+
+class SubmitReviewRequest(BaseModel):
+    food_rating: int = Field(ge=1, le=5)
+    delivery_rating: int = Field(ge=1, le=5)
+    tags: list[str] = Field(default_factory=list, max_length=8)
+    comment: str | None = Field(default=None, max_length=300)
 
 
 class AutoAssignRequest(BaseModel):
@@ -213,6 +223,11 @@ class Order(BaseModel):
     canteen: str
     destination: str
     items: list[OrderItem]
+    subtotal: int = 0
+    discount_amount: int = 0
+    coupon_code: str | None = None
+    is_preorder: bool = False
+    preorder_slot: str | None = None
     total: int
     status: OrderStatus
     cancel_reason: str | None = None
@@ -251,6 +266,7 @@ class Order(BaseModel):
     remaining_meters: int = 0
     pickup_remaining_meters: int = 0
     road_distance_m: int = 0
+    review: dict | None = None
     created_at: str
     updated_at: str
 

@@ -136,6 +136,16 @@ export default function OrderTrackerModal({ token, order, orders, campus, live, 
               ✓ Delivery partner {order.rider_name ?? 'your delivery partner'} has received your food
             </div>
           )}
+          {order.is_preorder && order.preorder_slot && (
+            <div className="rounded-xl border border-indigo-200 bg-indigo-50 px-4 py-2.5 text-xs font-extrabold text-indigo-900">
+              ⏰ PREORDER SCHEDULED · {order.preorder_slot}
+            </div>
+          )}
+          {order.coupon_code && (order.discount_amount ?? 0) > 0 && (
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-extrabold text-swiggy-green">
+              🏷️ COUPON {order.coupon_code} APPLIED · SAVED ₹{order.discount_amount}
+            </div>
+          )}
           <div className="flex items-center justify-between gap-3 rounded-xl bg-swiggy-surface p-3.5 text-xs">
             <span className="font-semibold text-swiggy-charcoal">{order.items.map((item) => `${item.name} × ${item.quantity}`).join(' · ')}</span>
             <span className="shrink-0 text-sm font-extrabold text-swiggy-ink">₹{order.total}</span>

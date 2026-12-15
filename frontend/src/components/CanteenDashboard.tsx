@@ -549,6 +549,16 @@ export default function CanteenDashboard({ session, orders, live, onRefresh }: P
                           BATCHED ({order.batch_size} orders)
                         </span>
                       )}
+                      {order.is_preorder && order.preorder_slot && (
+                        <span className="rounded-full bg-indigo-100 px-2.5 py-0.5 text-[10px] font-extrabold text-indigo-800">
+                          PREORDER · {order.preorder_slot}
+                        </span>
+                      )}
+                      {order.coupon_code && (
+                        <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-[10px] font-extrabold text-emerald-800">
+                          {order.coupon_code} (−₹{order.discount_amount ?? 0})
+                        </span>
+                      )}
                       {order.jit_state && (
                         <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-[10px] font-bold text-slate-600">
                           {order.jit_state}

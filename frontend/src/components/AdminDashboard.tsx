@@ -365,6 +365,11 @@ export default function AdminDashboard({ session, orders, campus, live, onRefres
                         BATCHED ({order.batch_size} orders)
                       </span>
                     )}
+                    {order.is_preorder && order.preorder_slot && (
+                      <span className="rounded-full bg-indigo-100 px-2.5 py-0.5 text-[10px] font-extrabold text-indigo-800">
+                        PREORDER · {order.preorder_slot}
+                      </span>
+                    )}
                     {(jit?.jit_badge || order.jit_state) && !['DELIVERED', 'CANCELLED'].includes(order.status) && (
                       <span className={`rounded-full px-2.5 py-0.5 text-[10px] font-extrabold ${(jit?.ready_for_dispatch ?? order.jit_hold_min === 0) ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-900'}`}>
                         {jit?.jit_badge ?? order.jit_state}
