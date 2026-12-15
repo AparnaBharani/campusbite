@@ -23,9 +23,14 @@ export function VegBadge({ vegetarian }: { vegetarian: boolean }) {
         vegetarian ? 'border-[#1ba672]' : 'border-[#e43b4f]'
       }`}
     >
-      <span
-        className={`h-2 w-2 rounded-full ${vegetarian ? 'bg-[#1ba672]' : 'bg-[#e43b4f]'}`}
-      />
+      {vegetarian ? (
+        <span className="h-2 w-2 rounded-full bg-[#1ba672]" />
+      ) : (
+        <span
+          aria-hidden="true"
+          className="h-0 w-0 border-x-[4px] border-b-[7px] border-x-transparent border-b-[#e43b4f]"
+        />
+      )}
     </span>
   );
 }

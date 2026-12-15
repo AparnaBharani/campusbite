@@ -85,6 +85,12 @@ MENU_PREP_MINUTES: dict[int, int] = {
     16: 2,  # Filter Coffee
     17: 8,  # Veg Biryani
     18: 6,  # Chole Bhature
+    19: 9,  # Chicken Biryani
+    20: 6,  # Egg Fried Rice
+    21: 6,  # Chicken Roll
+    22: 3,  # Egg Puff
+    23: 5,  # Chicken Sandwich
+    24: 8,  # Pepper Chicken Noodles
 }
 
 

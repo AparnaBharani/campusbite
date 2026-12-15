@@ -129,6 +129,20 @@ class CanteenMenuTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(deleted["deleted"])
         self.assertFalse(any(i["id"] == created["id"] for i in main.menu))
 
+    async def test_veg_nonveg_and_swiggy_menu_filters(self) -> None:
+        veg_items = await main.get_menu(vegetarian=True)
+        nonveg_items = await main.get_menu(vegetarian=False)
+        self.assertTrue(all(item["vegetarian"] is True for item in veg_items))
+        self.assertTrue(all(item["vegetarian"] is False for item in nonveg_items))
+        self.assertGreaterEqual(len(nonveg_items), 6)
+
+        budget_sorted = await main.get_menu(canteen="Main Canteen", max_price=80, sort_by="price_asc")
+        self.assertTrue(all(item["price"] <= 80 for item in budget_sorted))
+        self.assertEqual([item["price"] for item in budget_sorted], sorted(item["price"] for item in budget_sorted))
+
+        fast_rated = await main.get_menu(min_rating=4.5, max_prep=5)
+        self.assertTrue(all(item["rating"] >= 4.5 and item["prep_minutes"] <= 5 for item in fast_rated))
+
 
 if __name__ == "__main__":
     unittest.main()
