@@ -143,6 +143,7 @@ def init_db(database_url: str | None = None, *, seed_count: int = DEFAULT_SEED_U
         log.warning("DATABASE_URL not set; running with in-memory fallback store")
         return False
 
+    pool: Any = None
     try:
         from psycopg.rows import dict_row
         from psycopg_pool import ConnectionPool
@@ -165,6 +166,9 @@ def init_db(database_url: str | None = None, *, seed_count: int = DEFAULT_SEED_U
                     conn.execute(sql_file.read_text(encoding="utf-8"))
                 _seed_initial_data(conn, seed_count=seed_count)
                 conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
             finally:
                 conn.execute("SELECT pg_advisory_unlock(88421001)")
         _pool = pool
@@ -172,6 +176,11 @@ def init_db(database_url: str | None = None, *, seed_count: int = DEFAULT_SEED_U
         log.info("PostgreSQL pool ready (min=%s, max=%s)", min_size, max_size)
         return True
     except Exception as exc:
+        if pool is not None:
+            try:
+                pool.close()
+            except Exception:
+                pass
         _pool = None
         _db_error = str(exc)
         log.exception("Failed to initialize PostgreSQL pool: %s", exc)
@@ -186,12 +195,23 @@ def close_db() -> None:
 
 
 def _seed_initial_data(conn: Any, *, seed_count: int = DEFAULT_SEED_USERS) -> None:
-    for item in DEFAULT_MENU:
+    from psycopg.types.json import Jsonb
+    from parity import enrich_menu_item
+
+    for raw_item in DEFAULT_MENU:
+        item = enrich_menu_item(raw_item)
         conn.execute(
             """
-            INSERT INTO menu_items (id, name, canteen, price, category, vegetarian, rating, available, prep_minutes)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT (id) DO NOTHING
+            INSERT INTO menu_items (
+              id, name, canteen, price, category, vegetarian, rating, available, prep_minutes,
+              description, allergens, variants_json, addons_json
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (id) DO UPDATE SET
+              description = CASE WHEN COALESCE(menu_items.description, '') = '' THEN EXCLUDED.description ELSE menu_items.description END,
+              allergens = CASE WHEN cardinality(menu_items.allergens) = 0 THEN EXCLUDED.allergens ELSE menu_items.allergens END,
+              variants_json = CASE WHEN jsonb_array_length(menu_items.variants_json) = 0 THEN EXCLUDED.variants_json ELSE menu_items.variants_json END,
+              addons_json = CASE WHEN jsonb_array_length(menu_items.addons_json) = 0 THEN EXCLUDED.addons_json ELSE menu_items.addons_json END
             """,
             (
                 item["id"],
@@ -203,6 +223,10 @@ def _seed_initial_data(conn: Any, *, seed_count: int = DEFAULT_SEED_USERS) -> No
                 item["rating"],
                 item["available"],
                 item.get("prep_minutes", 5),
+                item["description"],
+                item["allergens"],
+                Jsonb(item["variants"]),
+                Jsonb(item["addons"]),
             ),
         )
 

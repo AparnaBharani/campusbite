@@ -1,7 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { length, lineString, nearestPointOnLine, point } from '@turf/turf';
 import { createCampusRouter } from './campusRouting';
-import type { AdminStats, CampusGeoJSON, CampusLocations, CampusMapData, CostMatrixRow, DispatchState, FleetUtilization, LiveSnapshot, MenuItem, Order, PaymentConfigInfo, PaymentOrderSession, RecommendationsResponse, RiderLocationMessage, SearchResponse, Session, SmtpStatus, SubmitUtrPayload, VerifyPaymentPayload } from './types';
+import type {
+  AdminStats, BillPreview, CampusGeoJSON, CampusLocations, CampusMapData, CostMatrixRow,
+  Coupon, DispatchState, FleetUtilization, LiveSnapshot, MenuItem, Order, OrderMessage,
+  OrderReview, PaymentConfigInfo, PaymentOrderSession, ProfileSummary, RecommendationsResponse,
+  RiderLocationMessage, SavedAddress, SearchResponse, Session, SmtpStatus, SubmitUtrPayload,
+  SupportTicket, VerifyPaymentPayload,
+} from './types';
 
 const API_BASE = (import.meta.env.VITE_API_URL as string | undefined)?.replace(/\/$/, '') ?? '';
 
@@ -271,3 +277,60 @@ export const confirmOrderUtr = (
   token: string,
   body: { approved: boolean; prep_minutes?: number; rejection_reason?: string },
 ) => api<Order>(`/api/orders/${orderId}/payment/confirm-utr`, token, { method: 'POST', body: JSON.stringify(body) });
+
+export const getCoupons = (token: string) => api<Coupon[]>('/api/coupons', token);
+export const previewCouponBill = (
+  token: string,
+  body: {
+    canteen: string;
+    items: { item_id: number; quantity: number; variant_label?: string; addons?: { name: string; price: number }[] }[];
+    coupon_code?: string | null;
+    rider_tip?: number;
+    use_wallet?: boolean;
+  },
+) => api<BillPreview>('/api/coupons/preview', token, { method: 'POST', body: JSON.stringify(body) });
+
+export const getProfileSummary = (token: string) => api<ProfileSummary>('/api/profile/summary', token);
+export const toggleCampusOne = (token: string, active: boolean) =>
+  api<ProfileSummary>('/api/profile/campus-one', token, { method: 'POST', body: JSON.stringify({ active }) });
+export const topupWallet = (token: string, amount: number) =>
+  api<{ wallet_balance: number }>('/api/profile/wallet/topup', token, { method: 'POST', body: JSON.stringify({ amount }) });
+
+export const saveAddressApi = (
+  token: string,
+  body: { label: string; landmark: string; note?: string; lat?: number; lon?: number },
+) => api<SavedAddress>('/api/addresses', token, { method: 'POST', body: JSON.stringify(body) });
+export const deleteAddressApi = (token: string, addrId: string) =>
+  api<{ deleted: boolean }>(`/api/addresses/${addrId}`, token, { method: 'DELETE' });
+
+export const payOrderCod = (orderId: string, token: string) =>
+  api<Order>(`/api/orders/${orderId}/payment/cod`, token, { method: 'POST' });
+
+export const submitOrderReview = (
+  orderId: string,
+  token: string,
+  body: { food_rating: number; rider_rating: number; tags: string[]; comment: string },
+) => api<OrderReview>(`/api/orders/${orderId}/review`, token, { method: 'POST', body: JSON.stringify(body) });
+export const listReviewsApi = (token: string, params?: { canteen?: string; rider_id?: string }) => {
+  const sp = new URLSearchParams();
+  if (params?.canteen) sp.set('canteen', params.canteen);
+  if (params?.rider_id) sp.set('rider_id', params.rider_id);
+  const qs = sp.toString();
+  return api<OrderReview[]>(`/api/reviews${qs ? `?${qs}` : ''}`, token);
+};
+
+export const listOrderMessages = (orderId: string, token: string) =>
+  api<OrderMessage[]>(`/api/orders/${orderId}/messages`, token);
+export const sendOrderMessage = (orderId: string, token: string, body: string) =>
+  api<OrderMessage>(`/api/orders/${orderId}/messages`, token, { method: 'POST', body: JSON.stringify({ body }) });
+
+export const listSupportTickets = (token: string) => api<SupportTicket[]>('/api/support/tickets', token);
+export const createSupportTicket = (
+  token: string,
+  body: { order_id?: string | null; category: string; message: string },
+) => api<SupportTicket>('/api/support/tickets', token, { method: 'POST', body: JSON.stringify(body) });
+export const resolveSupportTicket = (
+  token: string,
+  ticketId: string,
+  body: { status: 'IN_REVIEW' | 'RESOLVED'; resolution_note: string; refund_amount: number },
+) => api<SupportTicket>(`/api/support/tickets/${ticketId}/resolve`, token, { method: 'POST', body: JSON.stringify(body) });

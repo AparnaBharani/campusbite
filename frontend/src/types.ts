@@ -3,16 +3,30 @@ export type OrderStatus = 'PLACED' | 'CANCELLED' | 'AVAILABLE_PENDING_PAYMENT' |
 export type CancelReason = 'Food Over' | 'Bad Weather - Cannot Deliver' | 'Delivery Partner Unavailable';
 
 export interface Session { token: string; role: Role; name: string; credential: string; canteens: string[]; rider_id: string | null }
-export interface MenuItem { id: number; name: string; canteen: string; price: number; category: string; vegetarian: boolean; rating: number; available: boolean; prep_minutes?: number }
-export interface OrderItem { item_id: number; name: string; quantity: number; unit_price: number; vegetarian: boolean }
+export interface DishVariant { label: string; price_delta: number }
+export interface DishAddon { name: string; price: number }
+export interface MenuItem {
+  id: number; name: string; canteen: string; price: number; category: string; vegetarian: boolean;
+  rating: number; available: boolean; prep_minutes?: number;
+  description?: string; allergens?: string[]; variants?: DishVariant[]; addons?: DishAddon[]; rating_count?: number;
+}
+export interface OrderItem {
+  item_id: number; name: string; quantity: number; unit_price: number; vegetarian: boolean;
+  variant_label?: string | null; addons?: DishAddon[];
+}
 export interface Order {
   id: string; student: string; canteen: string; destination: string; items: OrderItem[]; total: number;
+  grand_total?: number; packaging_fee?: number; gst_amount?: number; delivery_fee?: number;
+  discount_amount?: number; rider_tip?: number; wallet_used?: number; coupon_code?: string | null;
+  cooking_instructions?: string | null; delivery_instructions?: string | null; no_contact_delivery?: boolean;
+  payment_channel?: 'upi' | 'cod' | 'wallet' | 'card' | 'netbanking';
+  refund_status?: string; refund_amount?: number;
   status: OrderStatus; cancel_reason: CancelReason | null; payment_status: 'UNPAID' | 'PENDING_VERIFICATION' | 'PAID'; paid_to: string | null;
   canteen_confirmed?: boolean;
   payment_gateway?: string | null; payment_method?: string | null; payment_app?: string | null;
   payment_id?: string | null; payment_utr?: string | null; payment_note?: string | null;
   gateway_order_id?: string | null; upi_id?: string | null;
-  payment_mode?: 'razorpay' | 'direct_upi' | 'sandbox' | null;
+  payment_mode?: 'razorpay' | 'direct_upi' | 'sandbox' | 'cod' | 'wallet' | null;
   otp?: string; rider_id: string | null; rider_name: string | null; created_at: string; updated_at: string;
   rider_status: string | null; rider_accepted: boolean; rider_requested_at: number | null;
   prep_minutes: number; prep_duration_sec: number; prep_remaining_sec: number; prep_started_at: number | null;
@@ -148,7 +162,47 @@ export interface Rider { id: string; name: string; status: string; position: [nu
 export interface LiveRoute { order_id: string; rider_id: string; coordinates: [number, number][] }
 export interface LiveSnapshot { type: 'live'; timestamp: number; riders: Rider[]; routes: LiveRoute[]; orders: Order[]; menu?: MenuItem[] }
 export interface SmtpStatus { configured: boolean; host: string | null; port: number | null; from_address: string | null; is_local_catcher: boolean; allow_local_catcher: boolean; allowed_student_domains: string[]; enforce_staff_passwords?: boolean }
-export interface CampusLocations { canteens: string[]; destinations: string[] }
+export interface CampusLocations {
+  canteens: string[]; destinations: string[];
+  canteen_coords?: Record<string, [number, number]>;
+  destination_coords?: Record<string, [number, number]>;
+}
+export interface Coupon {
+  code: string; title: string; description: string; canteen: string | null;
+  discount_type: 'PERCENT' | 'FLAT' | 'FREE_DELIVERY'; value: number; min_order: number;
+  max_discount: number; free_delivery: boolean; active: boolean;
+}
+export interface BillPreview {
+  subtotal: number; packaging_fee: number; delivery_fee: number; gst_amount: number;
+  rider_tip: number; discount_amount: number; grand_total: number; wallet_used: number;
+  to_pay: number; applied_coupon: string | null; free_delivery_applied: boolean;
+  coupon_error: string | null; wallet_balance?: number; campus_one_member?: boolean;
+}
+export interface SavedAddress {
+  id: string; student: string; label: string; landmark: string; note: string;
+  lat: number | null; lon: number | null; created_at: string;
+}
+export interface WalletLedgerEntry { id: number; order_id: string | null; delta: number; reason: string; created_at: string }
+export interface ProfileSummary {
+  wallet_balance: number; campus_one_member: boolean;
+  wallet_ledger: WalletLedgerEntry[]; saved_addresses: SavedAddress[];
+}
+export interface OrderReview {
+  order_id: string; student: string; canteen: string; rider_id: string | null;
+  food_rating: number; rider_rating: number; tags: string[]; comment: string; created_at: string;
+}
+export interface OrderMessage {
+  id: number; order_id: string; sender_role: string; sender_name: string; body: string; created_at: string;
+}
+export interface SupportTicket {
+  id: string; student: string; order_id: string | null; category: string; message: string;
+  status: 'OPEN' | 'IN_REVIEW' | 'RESOLVED'; resolution_note: string; refund_credited: number;
+  created_at: string; updated_at: string;
+}
+export interface CartLine {
+  key: string; item: MenuItem; quantity: number;
+  variant_label?: string; addons: DishAddon[]; unit_price: number;
+}
 export interface SearchDishResult extends MenuItem { search_score: number; matched_by: 'exact-name' | 'semantic-hybrid'; intent_match?: string }
 export interface SearchResponse { query: string; mode: string; items: SearchDishResult[] }
 export interface RecommendationItem extends MenuItem { predicted_demand: number; confidence: 'high' | 'medium' | 'early' }

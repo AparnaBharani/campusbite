@@ -1,41 +1,67 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   api,
   createOrderPayment,
+  deleteAddressApi,
   getCampusLocations,
+  getCoupons,
   getDispatchUtilization,
   getMenu,
-  getPaymentConfig,
+  getProfileSummary,
   getRecommendations,
+  payOrderCod,
+  previewCouponBill,
+  saveAddressApi,
   searchDishes,
   submitOrderUtr,
+  toggleCampusOne,
+  topupWallet,
   verifyOrderPayment,
 } from '../api';
+import { createCampusRouter } from '../campusRouting';
 import { notifyBrowser, playNotificationChime } from '../notifications';
 import { openRazorpayCheckout } from '../razorpay';
 import type {
+  BillPreview,
   CampusGeoJSON,
+  CartLine,
+  Coupon,
+  DishAddon,
   FleetUtilization,
   LiveSnapshot,
   MenuItem,
   Order,
-  PaymentConfigInfo,
   PaymentOrderSession,
+  ProfileSummary,
   RecommendationItem,
   SearchDishResult,
   Session,
   SubmitUtrPayload,
   VerifyPaymentPayload,
 } from '../types';
+import CartDrawer, { CartPanel, type PaymentChannelChoice } from './CartDrawer';
+import DishCustomizeModal from './DishCustomizeModal';
 import { CanteenArtwork, FoodArtwork } from './FoodArtwork';
+import InvoiceModal from './InvoiceModal';
 import LazyCampus3DMap from './LazyCampus3DMap';
-import LocationModal, { groupDestinations } from './LocationModal';
+import LocationModal from './LocationModal';
 import OrderTrackerModal from './OrderTrackerModal';
+import SupportModal from './SupportModal';
 import { describeOrderTelemetry, VegBadge } from './SwiggyBrand';
 import ToastStack, { type ToastItem } from './ToastStack';
 import UpiPaymentModal from './UpiPaymentModal';
 
-interface Props { session: Session; orders: Order[]; campus: CampusGeoJSON | null; live: LiveSnapshot | null; onRefresh: () => Promise<void> }
+interface Props {
+  session: Session;
+  orders: Order[];
+  campus: CampusGeoJSON | null;
+  live: LiveSnapshot | null;
+  navSignal?: { id: number; target: 'location' | 'cart' | 'support' | 'offers' | 'search' } | null;
+  onHeaderMeta?: (meta: { locationLabel: string; cartCount: number; walletBalance: number }) => void;
+  onRefresh: () => Promise<void>;
+}
+
+const MAX_CONCURRENT_ORDERS = 3;
 
 const fallbackDestinations = [
   'Amritam Gate', 'Main gate', 'Vasishta Gate', 'Ganga Gate', 'Yagnavalkya Gate',
@@ -61,44 +87,58 @@ const MIND_CATEGORIES = [
   { id: 'Quick', label: 'Express ≤3m', emoji: '⚡', bg: 'from-purple-100 to-indigo-50' },
 ];
 
-const CANTEEN_META: Record<string, { gradient: string; subtitle: string; offer: string; tag: string }> = {
+const CANTEEN_META: Record<string, { gradient: string; subtitle: string; offer: string; tag: string; costForTwo: number }> = {
   'Main Canteen': {
     gradient: 'from-[#ff5200] via-[#fc8019] to-[#ff9b42]',
     subtitle: 'North & South Indian · Sandwiches · Beverages',
     offer: 'CAMPUS FAVOURITE · ₹25 FLAT DELIVERY',
     tag: 'MC · Central Hub',
+    costForTwo: 140,
   },
   'IT Canteen': {
     gradient: 'from-[#1ba672] via-[#13895d] to-[#0f6b48]',
     subtitle: 'Dosa · Chilli Parotta · Fried Rice · Tea',
     offer: 'FAST PREP · 2–7 MINS',
     tag: 'IT · Academic Zone',
+    costForTwo: 130,
   },
   'MBA Canteen': {
     gradient: 'from-[#1f2937] via-[#3d4152] to-[#111827]',
     subtitle: 'Paneer Roll · Veg Biryani · Filter Coffee',
     offer: 'HIGH RATED · 4.7★ PICKS',
     tag: 'MBA · Business Block',
+    costForTwo: 160,
   },
 };
 
-const paymentOptions = [
-  { id: 'Google Pay', label: 'Google Pay', tab: 'apps' as const },
-  { id: 'PhonePe', label: 'PhonePe', tab: 'apps' as const },
-  { id: 'Paytm', label: 'Paytm', tab: 'apps' as const },
-  { id: 'UPI ID', label: 'UPI ID', tab: 'vpa' as const },
-];
+function lineKeyFor(itemId: number, variantLabel?: string, addons: DishAddon[] = []): string {
+  const addonsKey = [...addons].map((a) => a.name).sort().join('|');
+  return `${itemId}::${variantLabel ?? ''}::${addonsKey}`;
+}
 
-export default function StudentDashboard({ session, orders, campus, live, onRefresh }: Props) {
+export default function StudentDashboard({ session, orders, campus, live, navSignal, onHeaderMeta, onRefresh }: Props) {
   const [canteens, setCanteens] = useState<string[]>(fallbackCanteens);
   const [destinations, setDestinations] = useState<string[]>(fallbackDestinations);
+  const [destinationCoords, setDestinationCoords] = useState<Record<string, [number, number]>>({});
   const [locationModalOpen, setLocationModalOpen] = useState(false);
+  const [cartDrawerOpen, setCartDrawerOpen] = useState(false);
+  const [supportModalOpen, setSupportModalOpen] = useState(false);
+  const [supportOrderId, setSupportOrderId] = useState<string | null>(null);
+  const [invoiceOrder, setInvoiceOrder] = useState<Order | null>(null);
+  const [customizingItem, setCustomizingItem] = useState<MenuItem | null>(null);
+  const [menuJumpOpen, setMenuJumpOpen] = useState(false);
+
   const [menu, setMenu] = useState<MenuItem[]>([]);
   const [menuLoading, setMenuLoading] = useState(true);
   const [recommendations, setRecommendations] = useState<RecommendationItem[]>([]);
   const [recsLoading, setRecsLoading] = useState(true);
+  const [coupons, setCoupons] = useState<Coupon[]>([]);
+  const [profile, setProfile] = useState<ProfileSummary | null>(null);
+
   const [canteen, setCanteen] = useState(fallbackCanteens[0]);
   const [destination, setDestination] = useState(fallbackDestinations[0]);
+  const [activeLocationLabel, setActiveLocationLabel] = useState(fallbackDestinations[0]);
+
   const [searchQuery, setSearchQuery] = useState('');
   const [remoteSearch, setRemoteSearch] = useState<SearchDishResult[] | null>(null);
   const [searchingRemote, setSearchingRemote] = useState(false);
@@ -107,19 +147,44 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
   const [fastPrepOnly, setFastPrepOnly] = useState(false);
   const [topRatedOnly, setTopRatedOnly] = useState(false);
   const [sortLowHigh, setSortLowHigh] = useState(false);
-  const [cart, setCart] = useState<Record<number, number>>({});
+  const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({});
+
+  const [cartLines, setCartLines] = useState<Record<string, CartLine>>({});
+  const [couponInput, setCouponInput] = useState('');
+  const [appliedCouponCode, setAppliedCouponCode] = useState<string | null>(null);
+  const [couponError, setCouponError] = useState('');
+  const [cookingInstructions, setCookingInstructions] = useState('');
+  const [deliveryInstructions, setDeliveryInstructions] = useState('');
+  const [noContact, setNoContact] = useState(false);
+  const [riderTip, setRiderTip] = useState(0);
+  const [useWallet, setUseWallet] = useState(false);
+  const [paymentChannel, setPaymentChannel] = useState<PaymentChannelChoice>('upi');
+  const [selectedUpiOption, setSelectedUpiOption] = useState<string>('Google Pay');
+  const [customUpiId, setCustomUpiId] = useState('');
+  const [serverBill, setServerBill] = useState<BillPreview | null>(null);
+
   const [trackerId, setTrackerId] = useState<string | null>(null);
+  const [focusedActiveId, setFocusedActiveId] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [pendingCheckout, setPendingCheckout] = useState<{ order: Order; paymentSession: PaymentOrderSession } | null>(null);
-  const [paymentConfig, setPaymentConfig] = useState<PaymentConfigInfo | null>(null);
   const [utilization, setUtilization] = useState<FleetUtilization | null>(null);
   const [deliverySlot, setDeliverySlot] = useState<string>('SLOT_NOW');
-  const [selectedUpiOption, setSelectedUpiOption] = useState<string>('Google Pay');
-  const [customUpiId, setCustomUpiId] = useState('');
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+
   const mindScrollRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const offersSectionRef = useRef<HTMLDivElement>(null);
   const prevOrderStatusRef = useRef<Record<string, string>>({});
+
+  const refreshProfile = useCallback(async () => {
+    try {
+      const summary = await getProfileSummary(session.token);
+      setProfile(summary);
+    } catch {
+      // Ignore profile fetch errors on fallback startup.
+    }
+  }, [session.token]);
 
   useEffect(() => {
     setMenuLoading(true);
@@ -135,19 +200,38 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
       .then((res) => setRecommendations(res.items ?? []))
       .catch(() => {})
       .finally(() => setRecsLoading(false));
-  }, [session.token]);
+    getCoupons(session.token).then(setCoupons).catch(() => {});
+    void refreshProfile();
+  }, [session.token, refreshProfile]);
 
   useEffect(() => {
     getCampusLocations()
       .then((loc) => {
         if (loc.canteens?.length) setCanteens(loc.canteens);
         if (loc.destinations?.length) setDestinations(loc.destinations);
+        if (loc.destination_coords) setDestinationCoords(loc.destination_coords);
       })
       .catch(() => {});
   }, []);
+
   useEffect(() => { if (live?.menu) setMenu(live.menu); }, [live?.menu]);
-  useEffect(() => { getPaymentConfig(session.token).then(setPaymentConfig).catch(() => {}); }, [session.token]);
   useEffect(() => { getDispatchUtilization(session.token).then(setUtilization).catch(() => {}); }, [session.token, orders.length, live?.timestamp]);
+
+  // Handle navbar clicks from App.tsx
+  useEffect(() => {
+    if (!navSignal) return;
+    if (navSignal.target === 'location') setLocationModalOpen(true);
+    else if (navSignal.target === 'cart') setCartDrawerOpen(true);
+    else if (navSignal.target === 'support') {
+      setSupportOrderId(null);
+      setSupportModalOpen(true);
+    } else if (navSignal.target === 'search') {
+      searchInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      window.setTimeout(() => searchInputRef.current?.focus(), 200);
+    } else if (navSignal.target === 'offers') {
+      offersSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }, [navSignal]);
 
   // Debounced cross-canteen semantic hybrid search
   useEffect(() => {
@@ -188,20 +272,107 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
         } else if (o.status === 'DELIVERED') {
           playNotificationChime('success');
           setToasts((t) => [{ id: `${o.id}-del`, title: `Order #${o.id} Delivered`, message: `Enjoy your meal from ${o.canteen}!`, tone: 'success' }, ...t.slice(0, 3)]);
+        } else if (o.status === 'CANCELLED' && o.refund_status === 'CREDITED_TO_WALLET') {
+          void refreshProfile();
+          setToasts((t) => [{ id: `${o.id}-ref`, title: `₹${o.refund_amount} Refunded`, message: `Credited to Campus Wallet for #${o.id}`, tone: 'info' }, ...t.slice(0, 3)]);
         }
       }
       prev[o.id] = o.status;
     }
-  }, [orders]);
+  }, [orders, refreshProfile]);
+
+  const activeOrders = useMemo(
+    () => orders.filter((order) => order.status !== 'DELIVERED' && order.status !== 'CANCELLED'),
+    [orders],
+  );
+  const activeOrder = useMemo(
+    () => activeOrders.find((o) => o.id === focusedActiveId) ?? activeOrders[0] ?? null,
+    [activeOrders, focusedActiveId],
+  );
+
+  const lines = useMemo(
+    () => Object.values(cartLines).filter((line) => line.item.canteen === canteen && line.quantity > 0),
+    [cartLines, canteen],
+  );
+  const count = lines.reduce((sum, line) => sum + line.quantity, 0);
+  const subtotal = lines.reduce((sum, line) => sum + line.unit_price * line.quantity, 0);
+
+  // Sync top navbar metadata
+  useEffect(() => {
+    onHeaderMeta?.({
+      locationLabel: activeLocationLabel,
+      cartCount: count,
+      walletBalance: profile?.wallet_balance ?? 150,
+    });
+  }, [activeLocationLabel, count, profile?.wallet_balance, onHeaderMeta]);
+
+  // Server-authoritative bill preview
+  useEffect(() => {
+    if (!lines.length) {
+      setServerBill(null);
+      setCouponError('');
+      return;
+    }
+    let cancelled = false;
+    previewCouponBill(session.token, {
+      canteen,
+      items: lines.map((l) => ({
+        item_id: l.item.id,
+        quantity: l.quantity,
+        variant_label: l.variant_label,
+        addons: l.addons,
+      })),
+      coupon_code: appliedCouponCode,
+      rider_tip: riderTip,
+      use_wallet: useWallet || paymentChannel === 'wallet',
+    })
+      .then((res) => {
+        if (cancelled) return;
+        setServerBill(res);
+        setCouponError(res.coupon_error ?? '');
+        if (res.coupon_error && appliedCouponCode) {
+          setAppliedCouponCode(null);
+        }
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [canteen, lines, appliedCouponCode, riderTip, useWallet, paymentChannel, profile?.campus_one_member, session.token]);
+
+  const effectiveBill: BillPreview = useMemo(() => {
+    if (serverBill && serverBill.subtotal === subtotal) return serverBill;
+    const packaging = subtotal > 0 ? 5 : 0;
+    const gst = subtotal > 0 ? Math.round(subtotal * 0.05) : 0;
+    const freeDel = Boolean(profile?.campus_one_member && subtotal >= 99);
+    const delFee = subtotal > 0 ? (freeDel ? 0 : 25) : 0;
+    const grand = subtotal > 0 ? Math.max(1, subtotal + packaging + delFee + gst + riderTip) : 0;
+    const wBal = profile?.wallet_balance ?? 150;
+    const wUsed = (useWallet || paymentChannel === 'wallet') ? Math.min(wBal, grand) : 0;
+    return {
+      subtotal,
+      packaging_fee: packaging,
+      delivery_fee: delFee,
+      gst_amount: gst,
+      rider_tip: riderTip,
+      discount_amount: 0,
+      grand_total: grand,
+      wallet_used: wUsed,
+      to_pay: Math.max(0, grand - wUsed),
+      applied_coupon: null,
+      free_delivery_applied: freeDel,
+      coupon_error: null,
+    };
+  }, [serverBill, subtotal, riderTip, useWallet, paymentChannel, profile?.campus_one_member, profile?.wallet_balance]);
 
   const canteenSummary = useMemo(() => {
-    const map: Record<string, { count: number; avgRating: string; minPrep: number; maxPrep: number }> = {};
+    const map: Record<string, { count: number; totalRatings: number; avgRating: string; minPrep: number; maxPrep: number }> = {};
     for (const c of canteens) {
       const cItems = menu.filter((m) => m.canteen === c && m.available);
       const avg = cItems.length ? (cItems.reduce((s, i) => s + i.rating, 0) / cItems.length).toFixed(1) : '4.5';
+      const totalRatings = cItems.reduce((s, i) => s + (i.rating_count ?? 24), 0);
       const preps = cItems.map((i) => i.prep_minutes ?? 5);
       map[c] = {
         count: cItems.length,
+        totalRatings,
         avgRating: avg,
         minPrep: preps.length ? Math.min(...preps) : 3,
         maxPrep: preps.length ? Math.max(...preps) : 8,
@@ -209,6 +380,11 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
     }
     return map;
   }, [canteens, menu]);
+
+  const outletRoute = useMemo(
+    () => (campus ? createCampusRouter(campus)(canteen, destination) : null),
+    [campus, canteen, destination],
+  );
 
   const items = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -226,24 +402,113 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
     return list;
   }, [menu, canteen, searchQuery, categoryFilter, vegOnly, fastPrepOnly, topRatedOnly, sortLowHigh]);
 
-  const groupedDestinations = useMemo(() => groupDestinations(destinations), [destinations]);
-  const activeOrder = useMemo(() => orders.find((order) => order.status !== 'DELIVERED' && order.status !== 'CANCELLED') ?? null, [orders]);
-  const canteenAvailableItems = useMemo(() => menu.filter((item) => item.canteen === canteen && item.available), [menu, canteen]);
-  const count = Object.values(cart).reduce((sum, quantity) => sum + quantity, 0);
-  const subtotal = canteenAvailableItems.reduce((sum, item) => sum + item.price * (cart[item.id] ?? 0), 0);
-  const total = subtotal + (count ? 25 : 0);
+  const categorizedSections = useMemo(() => {
+    const groups: { title: string; items: MenuItem[] }[] = [];
+    const bestsellers = items.filter((i) => i.rating >= 4.6);
+    if (bestsellers.length > 0 && categoryFilter === 'All') {
+      groups.push({ title: 'Recommended & Bestsellers', items: bestsellers });
+    }
+    const orderedCats = ['Meals', 'Rolls', 'Snacks', 'Drinks', 'Combos'];
+    const remainingCats = Array.from(new Set(items.map((i) => i.category))).filter((c) => !orderedCats.includes(c));
+    for (const cat of [...orderedCats, ...remainingCats]) {
+      const catItems = items.filter((i) => i.category === cat);
+      if (catItems.length > 0) groups.push({ title: cat, items: catItems });
+    }
+    return groups;
+  }, [items, categoryFilter]);
 
-  function addItemAcrossCanteens(targetItem: MenuItem) {
+  function quantityForItem(itemId: number): number {
+    return Object.values(cartLines)
+      .filter((l) => l.item.id === itemId && l.item.canteen === canteen)
+      .reduce((sum, l) => sum + l.quantity, 0);
+  }
+
+  function addLineToCart(targetItem: MenuItem, variantLabel?: string, addons: DishAddon[] = [], qty = 1) {
+    const unitPrice = targetItem.price
+      + ((targetItem.variants ?? []).find((v) => v.label === variantLabel)?.price_delta ?? 0)
+      + addons.reduce((s, a) => s + a.price, 0);
+    const key = lineKeyFor(targetItem.id, variantLabel, addons);
+
     if (targetItem.canteen !== canteen) {
       setCanteen(targetItem.canteen);
-      setCart({ [targetItem.id]: 1 });
+      setCartLines({ [key]: { key, item: targetItem, quantity: qty, variant_label: variantLabel, addons, unit_price: unitPrice } });
+      setAppliedCouponCode(null);
       setToasts((t) => [
         { id: `sw-${targetItem.id}-${Date.now()}`, title: `Switched to ${targetItem.canteen}`, message: `Added ${targetItem.name} to your cart.`, tone: 'info' },
         ...t.slice(0, 3),
       ]);
       return;
     }
-    setCart((value) => ({ ...value, [targetItem.id]: (value[targetItem.id] ?? 0) + 1 }));
+
+    setCartLines((prev) => {
+      const existing = prev[key];
+      return {
+        ...prev,
+        [key]: existing
+          ? { ...existing, quantity: existing.quantity + qty }
+          : { key, item: targetItem, quantity: qty, variant_label: variantLabel, addons, unit_price: unitPrice },
+      };
+    });
+  }
+
+  function handleItemAddClick(item: MenuItem) {
+    if ((item.variants?.length ?? 0) > 0 || (item.addons?.length ?? 0) > 0) {
+      setCustomizingItem(item);
+      return;
+    }
+    addLineToCart(item);
+  }
+
+  function decrementLastMatchingItem(itemId: number) {
+    setCartLines((prev) => {
+      const matchingKey = Object.keys(prev).reverse().find((k) => prev[k].item.id === itemId && prev[k].quantity > 0);
+      if (!matchingKey) return prev;
+      const nextQty = prev[matchingKey].quantity - 1;
+      const copy = { ...prev };
+      if (nextQty <= 0) delete copy[matchingKey];
+      else copy[matchingKey] = { ...copy[matchingKey], quantity: nextQty };
+      return copy;
+    });
+  }
+
+  function updateLineQty(key: string, delta: number) {
+    setCartLines((prev) => {
+      const line = prev[key];
+      if (!line) return prev;
+      const next = line.quantity + delta;
+      const copy = { ...prev };
+      if (next <= 0) delete copy[key];
+      else copy[key] = { ...line, quantity: next };
+      return copy;
+    });
+  }
+
+  function reorderPastOrder(pastOrder: Order) {
+    const byId = new Map(menu.filter((m) => m.available).map((m) => [m.id, m]));
+    const nextLines: Record<string, CartLine> = {};
+    let added = 0;
+    for (const oldItem of pastOrder.items) {
+      const fresh = byId.get(oldItem.item_id);
+      if (!fresh) continue;
+      const addons = oldItem.addons ?? [];
+      const variantLabel = oldItem.variant_label ?? undefined;
+      const unitPrice = fresh.price
+        + ((fresh.variants ?? []).find((v) => v.label === variantLabel)?.price_delta ?? 0)
+        + addons.reduce((s, a) => s + a.price, 0);
+      const key = lineKeyFor(fresh.id, variantLabel, addons);
+      nextLines[key] = { key, item: fresh, quantity: oldItem.quantity, variant_label: variantLabel, addons, unit_price: unitPrice };
+      added += oldItem.quantity;
+    }
+    if (!added) {
+      setToasts((t) => [{ id: `reord-${Date.now()}`, title: 'Items unavailable', message: `Could not reload items from #${pastOrder.id}`, tone: 'warning' }, ...t.slice(0, 3)]);
+      return;
+    }
+    setCanteen(pastOrder.canteen);
+    setDestination(pastOrder.destination);
+    setActiveLocationLabel(pastOrder.destination);
+    setCartLines(nextLines);
+    setCartDrawerOpen(true);
+    setToasts((t) => [{ id: `reord-${Date.now()}`, title: `Reloaded Order #${pastOrder.id}`, message: `${added} item(s) added from ${pastOrder.canteen}`, tone: 'success' }, ...t.slice(0, 3)]);
   }
 
   async function submitCartOrder(): Promise<Order> {
@@ -253,17 +518,35 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
         canteen,
         destination,
         delivery_slot: utilization?.peak_surge_active ? deliverySlot : null,
-        items: Object.entries(cart).filter(([, quantity]) => quantity > 0).map(([item_id, quantity]) => ({ item_id: Number(item_id), quantity })),
+        cooking_instructions: cookingInstructions.trim() || null,
+        delivery_instructions: deliveryInstructions.trim() || null,
+        no_contact_delivery: noContact,
+        coupon_code: appliedCouponCode,
+        rider_tip: riderTip,
+        use_wallet: useWallet || paymentChannel === 'wallet',
+        payment_channel: paymentChannel,
+        items: lines.map((l) => ({
+          item_id: l.item.id,
+          quantity: l.quantity,
+          variant_label: l.variant_label ?? null,
+          addons: l.addons,
+        })),
       }),
     });
-    setCart({});
-    await onRefresh();
+    setCartLines({});
+    setAppliedCouponCode(null);
+    setCouponInput('');
+    setCookingInstructions('');
+    setRiderTip(0);
+    setCartDrawerOpen(false);
+    setFocusedActiveId(order.id);
+    await Promise.all([onRefresh(), refreshProfile()]);
     return order;
   }
 
   async function placeOrder(payNow: boolean) {
-    if (!count || activeOrder) return;
-    if (payNow && selectedUpiOption === 'UPI ID') {
+    if (!count || activeOrders.length >= MAX_CONCURRENT_ORDERS) return;
+    if (payNow && paymentChannel === 'upi' && selectedUpiOption === 'UPI ID') {
       const cleaned = customUpiId.trim();
       if (!cleaned.includes('@') || cleaned.includes(' ') || cleaned.length < 5) {
         setError('Enter a valid UPI ID (for example: yourname@okicici) before paying.');
@@ -275,7 +558,13 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
     try {
       const order = await submitCartOrder();
       createdOrderId = order.id;
-      if (!payNow) {
+      if (order.payment_status === 'PAID' || !payNow) {
+        setTrackerId(order.id);
+        return;
+      }
+      if (paymentChannel === 'cod') {
+        await payOrderCod(order.id, session.token);
+        await onRefresh();
         setTrackerId(order.id);
         return;
       }
@@ -330,10 +619,78 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
 
   const trackerOrder = orders.find((order) => order.id === trackerId) ?? null;
   const activeRider = activeOrder?.rider_id ? live?.riders.find((r) => r.id === activeOrder.rider_id) : null;
+  const currentOutletMeta = CANTEEN_META[canteen] ?? {
+    gradient: 'from-slate-700 to-slate-900',
+    subtitle: 'Fresh campus kitchen',
+    offer: 'CAMPUS DELIVERY',
+    tag: canteen,
+    costForTwo: 140,
+  };
+  const currentOutletStats = canteenSummary[canteen] ?? { count: 0, totalRatings: 100, avgRating: '4.5', minPrep: 3, maxPrep: 8 };
+
+  const sharedCartProps = {
+    canteen,
+    destination,
+    destinations,
+    lines,
+    bill: effectiveBill,
+    coupons,
+    couponInput,
+    couponError,
+    profile,
+    cookingInstructions,
+    deliveryInstructions,
+    noContact,
+    riderTip,
+    useWallet,
+    paymentChannel,
+    selectedUpiOption,
+    customUpiId,
+    utilization,
+    deliverySlot,
+    activeOrdersCount: activeOrders.length,
+    maxConcurrentOrders: MAX_CONCURRENT_ORDERS,
+    busy,
+    onChangeDestination: (dest: string) => {
+      setDestination(dest);
+      setActiveLocationLabel(dest);
+    },
+    onOpenLocationModal: () => setLocationModalOpen(true),
+    onChangeDeliverySlot: setDeliverySlot,
+    onUpdateLineQty: updateLineQty,
+    onChangeCouponInput: setCouponInput,
+    onApplyCoupon: (code: string | null) => {
+      setAppliedCouponCode(code);
+      if (code) setCouponInput(code);
+      else {
+        setCouponInput('');
+        setCouponError('');
+      }
+    },
+    onToggleCampusOne: async (active: boolean) => {
+      const updated = await toggleCampusOne(session.token, active);
+      setProfile((prev) => prev ? { ...prev, ...updated } : updated);
+      setToasts((t) => [{ id: `c1-${Date.now()}`, title: active ? 'Campus One Activated' : 'Campus One Paused', message: active ? 'Free delivery unlocked on ₹99+ orders!' : 'Standard ₹25 delivery fee applies.', tone: 'success' }, ...t.slice(0, 3)]);
+    },
+    onChangeCookingInstructions: setCookingInstructions,
+    onChangeDeliveryInstructions: setDeliveryInstructions,
+    onChangeNoContact: setNoContact,
+    onChangeRiderTip: setRiderTip,
+    onChangeUseWallet: setUseWallet,
+    onChangePaymentChannel: setPaymentChannel,
+    onChangeSelectedUpiOption: setSelectedUpiOption,
+    onChangeCustomUpiId: setCustomUpiId,
+    onTopupWallet: async () => {
+      const res = await topupWallet(session.token, 100);
+      await refreshProfile();
+      setToasts((t) => [{ id: `topup-${Date.now()}`, title: '+₹100 Added to Wallet', message: `Balance is now ₹${res.wallet_balance}`, tone: 'success' }, ...t.slice(0, 3)]);
+    },
+    onPlaceOrder: (payNow: boolean) => void placeOrder(payNow),
+  };
 
   return (
-    <div className="pb-12">
-      {/* Swiggy.com Bold Signature #ff5200 Hero + Cross-Canteen Semantic Search */}
+    <div className="pb-24 lg:pb-12">
+      {/* Swiggy Bold Signature #ff5200 Hero + Cross-Canteen Semantic Search */}
       <section className="bg-swiggy-orange text-white">
         <div className="mx-auto max-w-[1280px] px-4 py-8 sm:px-6 sm:py-10">
           <div className="flex flex-col justify-between gap-6 lg:flex-row lg:items-end">
@@ -344,23 +701,33 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
                   onClick={() => setLocationModalOpen(true)}
                   className="inline-flex items-center gap-2 rounded-full bg-white/15 px-3.5 py-1 text-[11px] font-extrabold tracking-wide transition hover:bg-white/25"
                 >
-                  <span>📍 Drop-off: {destination}</span>
-                  <span className="underline">Change ({destinations.length})</span>
+                  <span>📍 Drop-off: {activeLocationLabel}</span>
+                  <span className="underline">GPS / Saved ({destinations.length})</span>
                 </button>
+                {activeOrders.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => activeOrder && setTrackerId(activeOrder.id)}
+                    className="inline-flex items-center gap-1.5 rounded-full bg-swiggy-ink px-3 py-1 text-[11px] font-extrabold text-white hover:bg-slate-800"
+                  >
+                    <span>🛵 {activeOrders.length} Active {activeOrders.length === 1 ? 'Order' : 'Orders'}</span>
+                    <span className="text-swiggy-orange">Track →</span>
+                  </button>
+                )}
               </div>
               <h1 className="mt-3 font-display text-3xl font-extrabold leading-tight tracking-tight sm:text-4xl">
                 Order food from campus canteens. Discover best dishes.
               </h1>
               <p className="mt-2 text-sm text-white/90">
-                Smart intent search across Main, IT &amp; MBA Canteens, hourly campus picks, and live 3D scooty tracking.
+                Smart intent search, customisable portions, coupons &amp; Campus One, Wallet/COD/UPI checkout, and live 3D scooty tracking.
               </p>
             </div>
 
-            {/* Swiggy Cross-Canteen Semantic Search Bar */}
             <div className="w-full lg:max-w-md">
               <div className="flex items-center gap-3 rounded-2xl bg-white px-4 py-3 text-swiggy-ink shadow-lift">
                 <span className="text-swiggy-orange">🔍</span>
                 <input
+                  ref={searchInputRef}
                   aria-label="Search for dishes or intent across all canteens"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
@@ -390,13 +757,48 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
                 Peak-Hour Surge · {utilization.utilization_pct}% Fleet Utilization
               </span>
               <p className="mt-1 font-semibold">
-                High campus lunch demand ({utilization.active_orders}/{utilization.total_capacity} rider slots active). Choose a time-boxed delivery slot in your cart to avoid queue delays.
+                High campus demand ({utilization.active_orders}/{utilization.total_capacity} rider slots active). Pick a delivery slot in your cart.
               </p>
             </div>
           </div>
         )}
 
-        {/* Cross-Canteen Semantic Search Results Drawer */}
+        {/* Concurrent Multi-Order Switcher Strip */}
+        {activeOrders.length > 0 && (
+          <div className="mt-5 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-orange-200 bg-orange-50/70 px-4 py-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[10px] font-extrabold uppercase tracking-wider text-swiggy-orange">
+                Active Orders ({activeOrders.length}/{MAX_CONCURRENT_ORDERS})
+              </span>
+              {activeOrders.map((ao) => {
+                const selected = ao.id === activeOrder?.id;
+                return (
+                  <button
+                    key={ao.id}
+                    type="button"
+                    onClick={() => setFocusedActiveId(ao.id)}
+                    className={`rounded-xl px-3 py-1.5 text-xs font-extrabold transition ${
+                      selected ? 'bg-swiggy-orange text-white shadow-sm' : 'bg-white text-swiggy-ink border border-orange-200 hover:bg-orange-100/50'
+                    }`}
+                  >
+                    #{ao.id} · {ao.canteen} ({ao.status.replaceAll('_', ' ')})
+                  </button>
+                );
+              })}
+            </div>
+            {activeOrder && (
+              <button
+                type="button"
+                onClick={() => setTrackerId(activeOrder.id)}
+                className="rounded-xl bg-swiggy-ink px-3.5 py-1.5 text-xs font-extrabold text-white hover:bg-slate-800"
+              >
+                Open Live Tracker &amp; Chat →
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Cross-Canteen Semantic Search Results */}
         {searchQuery.trim().length >= 2 && (
           <section className="mt-6 rounded-2xl border border-orange-200 bg-white p-5 shadow-card">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -405,25 +807,16 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
                   Smart Campus Search · All Canteens
                 </div>
                 <h2 className="font-display text-lg font-extrabold text-swiggy-ink">
-                  {searchingRemote
-                    ? `Searching for “${searchQuery.trim()}”…`
-                    : `${remoteSearch?.length ?? 0} matching dishes across campus`}
+                  {searchingRemote ? `Searching for “${searchQuery.trim()}”…` : `${remoteSearch?.length ?? 0} matching dishes across campus`}
                 </h2>
               </div>
-              <button
-                type="button"
-                onClick={() => setSearchQuery('')}
-                className="text-xs font-extrabold text-swiggy-orange hover:underline"
-              >
+              <button type="button" onClick={() => setSearchQuery('')} className="text-xs font-extrabold text-swiggy-orange hover:underline">
                 Close search
               </button>
             </div>
-
             {searchingRemote ? (
               <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                {[1, 2, 3].map((idx) => (
-                  <div key={idx} className="h-24 animate-pulse rounded-2xl bg-slate-100" />
-                ))}
+                {[1, 2, 3].map((idx) => <div key={idx} className="h-24 animate-pulse rounded-2xl bg-slate-100" />)}
               </div>
             ) : remoteSearch && remoteSearch.length > 0 ? (
               <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
@@ -440,54 +833,44 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
                         <div className="mt-0.5 flex items-center gap-2 text-xs font-bold text-swiggy-charcoal">
                           <span>₹{item.price}</span>
                           <span className="text-[10px] text-swiggy-slate">
-                            · {item.intent_match ? `${item.intent_match} pick` : item.matched_by === 'exact-name' ? 'Exact match' : 'Semantic'}
+                            · {item.intent_match ? `${item.intent_match} pick` : item.matched_by === 'exact-name' ? 'Exact' : 'Semantic'}
                           </span>
                         </div>
                       </div>
                     </div>
                     <button
                       type="button"
-                      onClick={() => addItemAcrossCanteens(item)}
+                      onClick={() => handleItemAddClick(item)}
                       className="shrink-0 rounded-xl border border-emerald-200 bg-white px-3 py-1.5 text-xs font-extrabold text-swiggy-green shadow-sm hover:bg-emerald-50"
                     >
-                      {item.canteen === canteen && (cart[item.id] ?? 0) > 0 ? `+1 (${cart[item.id]})` : 'ADD'}
+                      ADD
                     </button>
                   </article>
                 ))}
               </div>
             ) : (
-              <p className="mt-3 text-xs text-swiggy-slate">No dishes matched &ldquo;{searchQuery.trim()}&rdquo; across canteens.</p>
+              <p className="mt-3 text-xs text-swiggy-slate">No dishes matched &ldquo;{searchQuery.trim()}&rdquo;.</p>
             )}
           </section>
         )}
 
-        {/* Section 1: Picked for This Hour (28-Day Seasonal Demand Forecast) */}
+        {/* Picked for This Hour */}
         <section className="mt-7 border-b border-slate-200/80 pb-7">
           <div className="flex flex-wrap items-end justify-between gap-2">
             <div>
-              <div className="text-[10px] font-extrabold uppercase tracking-[.16em] text-swiggy-orange">
-                28-day IST mealtime forecast
-              </div>
-              <h2 className="font-display text-xl font-extrabold tracking-tight text-swiggy-ink sm:text-2xl">
-                Picked for this hour
-              </h2>
+              <div className="text-[10px] font-extrabold uppercase tracking-[.16em] text-swiggy-orange">28-day IST mealtime forecast</div>
+              <h2 className="font-display text-xl font-extrabold tracking-tight text-swiggy-ink sm:text-2xl">Picked for this hour</h2>
             </div>
-            <span className="text-xs font-semibold text-swiggy-slate">Cached per hour · personalized to your past orders</span>
+            <span className="text-xs font-semibold text-swiggy-slate">Cached per hour · personalized to your orders</span>
           </div>
-
           {recsLoading ? (
             <div className="mt-4 grid gap-3 sm:grid-cols-3 lg:grid-cols-6">
-              {[1, 2, 3, 4, 5, 6].map((idx) => (
-                <div key={idx} className="h-36 animate-pulse rounded-2xl bg-slate-200/70" />
-              ))}
+              {[1, 2, 3, 4, 5, 6].map((idx) => <div key={idx} className="h-36 animate-pulse rounded-2xl bg-slate-200/70" />)}
             </div>
           ) : (
             <div className="no-scrollbar mt-4 flex gap-3.5 overflow-x-auto pb-1">
               {recommendations.map((rec) => (
-                <div
-                  key={rec.id}
-                  className="flex w-52 shrink-0 flex-col justify-between rounded-2xl border border-slate-200/80 bg-white p-3.5 shadow-card transition hover:-translate-y-0.5 hover:shadow-lift"
-                >
+                <div key={rec.id} className="flex w-52 shrink-0 flex-col justify-between rounded-2xl border border-slate-200/80 bg-white p-3.5 shadow-card transition hover:-translate-y-0.5 hover:shadow-lift">
                   <div>
                     <div className="flex items-center justify-between gap-1">
                       <span className="rounded-full bg-orange-50 px-2 py-0.5 text-[9px] font-extrabold uppercase text-swiggy-orange">
@@ -503,7 +886,7 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
                     <span className="text-sm font-extrabold text-swiggy-ink">₹{rec.price}</span>
                     <button
                       type="button"
-                      onClick={() => addItemAcrossCanteens(rec)}
+                      onClick={() => handleItemAddClick(rec)}
                       className="rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 py-1 text-xs font-extrabold text-swiggy-green hover:bg-emerald-100"
                     >
                       ADD
@@ -515,80 +898,38 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
           )}
         </section>
 
-        {/* Section 2: Swiggy "What's on your mind?" Category Carousel */}
+        {/* What's on your mind? */}
         <section className="mt-7 border-b border-slate-200/80 pb-7">
           <div className="flex items-center justify-between gap-3">
-            <h2 className="font-display text-xl font-extrabold tracking-tight text-swiggy-ink sm:text-2xl">
-              What&apos;s on your mind?
-            </h2>
+            <h2 className="font-display text-xl font-extrabold tracking-tight text-swiggy-ink sm:text-2xl">What&apos;s on your mind?</h2>
             <div className="flex items-center gap-2">
-              <button
-                type="button"
-                aria-label="Scroll categories left"
-                onClick={() => mindScrollRef.current?.scrollBy({ left: -240, behavior: 'smooth' })}
-                className="grid h-8 w-8 place-items-center rounded-full bg-swiggy-surface text-sm font-extrabold text-swiggy-ink hover:bg-slate-200"
-              >
-                ←
-              </button>
-              <button
-                type="button"
-                aria-label="Scroll categories right"
-                onClick={() => mindScrollRef.current?.scrollBy({ left: 240, behavior: 'smooth' })}
-                className="grid h-8 w-8 place-items-center rounded-full bg-swiggy-surface text-sm font-extrabold text-swiggy-ink hover:bg-slate-200"
-              >
-                →
-              </button>
+              <button type="button" aria-label="Scroll categories left" onClick={() => mindScrollRef.current?.scrollBy({ left: -240, behavior: 'smooth' })} className="grid h-8 w-8 place-items-center rounded-full bg-swiggy-surface text-sm font-extrabold text-swiggy-ink hover:bg-slate-200">←</button>
+              <button type="button" aria-label="Scroll categories right" onClick={() => mindScrollRef.current?.scrollBy({ left: 240, behavior: 'smooth' })} className="grid h-8 w-8 place-items-center rounded-full bg-swiggy-surface text-sm font-extrabold text-swiggy-ink hover:bg-slate-200">→</button>
             </div>
           </div>
-
           <div ref={mindScrollRef} className="no-scrollbar mt-5 flex gap-4 overflow-x-auto pb-1">
             {MIND_CATEGORIES.map((cat) => {
               const selected = categoryFilter === cat.id;
               return (
-                <button
-                  key={cat.id}
-                  type="button"
-                  onClick={() => setCategoryFilter(cat.id)}
-                  className="group flex shrink-0 flex-col items-center gap-2.5 text-center"
-                >
-                  <span
-                    className={`grid h-24 w-24 place-items-center rounded-full bg-gradient-to-br ${cat.bg} text-4xl shadow-sm transition group-hover:scale-105 ${
-                      selected ? 'ring-4 ring-swiggy-orange ring-offset-2' : 'ring-1 ring-black/5'
-                    }`}
-                  >
+                <button key={cat.id} type="button" onClick={() => setCategoryFilter(cat.id)} className="group flex shrink-0 flex-col items-center gap-2.5 text-center">
+                  <span className={`grid h-24 w-24 place-items-center rounded-full bg-gradient-to-br ${cat.bg} text-4xl shadow-sm transition group-hover:scale-105 ${selected ? 'ring-4 ring-swiggy-orange ring-offset-2' : 'ring-1 ring-black/5'}`}>
                     {cat.emoji}
                   </span>
-                  <span className={`text-xs font-extrabold ${selected ? 'text-swiggy-orange' : 'text-swiggy-charcoal'}`}>
-                    {cat.label}
-                  </span>
+                  <span className={`text-xs font-extrabold ${selected ? 'text-swiggy-orange' : 'text-swiggy-charcoal'}`}>{cat.label}</span>
                 </button>
               );
             })}
           </div>
         </section>
 
-        {/* Section 3: Swiggy "Top canteen chains on campus" Cards */}
+        {/* Top canteen chains on campus */}
         <section className="mt-7 border-b border-slate-200/80 pb-8">
-          <div className="flex flex-wrap items-end justify-between gap-2">
-            <div>
-              <h2 className="font-display text-xl font-extrabold tracking-tight text-swiggy-ink sm:text-2xl">
-                Top canteen chains on campus
-              </h2>
-              <p className="mt-1 text-xs font-medium text-swiggy-slate">
-                Select a canteen to browse its live menu (one canteen per order keeps delivery fast).
-              </p>
-            </div>
-          </div>
-
+          <h2 className="font-display text-xl font-extrabold tracking-tight text-swiggy-ink sm:text-2xl">Top canteen chains on campus</h2>
+          <p className="mt-1 text-xs font-medium text-swiggy-slate">Switch between campus outlets or place concurrent orders across canteens.</p>
           <div className="mt-5 grid gap-5 sm:grid-cols-3">
             {canteens.map((name) => {
-              const meta = CANTEEN_META[name] ?? {
-                gradient: 'from-slate-700 to-slate-900',
-                subtitle: 'Fresh campus specials',
-                offer: 'CAMPUS DELIVERY',
-                tag: name,
-              };
-              const info = canteenSummary[name] ?? { count: 0, avgRating: '4.5', minPrep: 3, maxPrep: 8 };
+              const meta = CANTEEN_META[name] ?? { gradient: 'from-slate-700 to-slate-900', subtitle: 'Fresh specials', offer: 'CAMPUS DELIVERY', tag: name, costForTwo: 140 };
+              const info = canteenSummary[name] ?? { count: 0, totalRatings: 100, avgRating: '4.5', minPrep: 3, maxPrep: 8 };
               const active = canteen === name;
               return (
                 <button
@@ -597,43 +938,28 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
                   onClick={() => {
                     if (canteen !== name) {
                       setCanteen(name);
-                      setCart({});
+                      setCartLines({});
+                      setAppliedCouponCode(null);
                     }
                   }}
-                  className={`group overflow-hidden rounded-2xl bg-white text-left transition duration-200 hover:-translate-y-0.5 ${
-                    active ? 'ring-2 ring-swiggy-orange shadow-lift' : 'border border-slate-200/80 shadow-card'
-                  }`}
+                  className={`group overflow-hidden rounded-2xl bg-white text-left transition duration-200 hover:-translate-y-0.5 ${active ? 'ring-2 ring-swiggy-orange shadow-lift' : 'border border-slate-200/80 shadow-card'}`}
                 >
                   <div className={`relative h-32 bg-gradient-to-br ${meta.gradient} p-4 text-white`}>
-                    <div className="pointer-events-none absolute inset-0">
-                      <CanteenArtwork canteen={name} />
-                    </div>
+                    <div className="pointer-events-none absolute inset-0"><CanteenArtwork canteen={name} /></div>
                     <div className="relative flex items-center justify-between">
-                      <span className="rounded-lg bg-white/20 px-2.5 py-1 text-[10px] font-extrabold uppercase tracking-wider backdrop-blur-sm">
-                        {meta.tag}
-                      </span>
-                      {active && (
-                        <span className="rounded-full bg-white px-2.5 py-1 text-[10px] font-extrabold text-swiggy-orange">
-                          SELECTED
-                        </span>
-                      )}
+                      <span className="rounded-lg bg-white/20 px-2.5 py-1 text-[10px] font-extrabold uppercase tracking-wider backdrop-blur-sm">{meta.tag}</span>
+                      {active && <span className="rounded-full bg-white px-2.5 py-1 text-[10px] font-extrabold text-swiggy-orange">SELECTED</span>}
                     </div>
                     <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 via-black/40 to-transparent px-4 pb-3 pt-6">
-                      <div className="text-[11px] font-extrabold uppercase tracking-wider text-white">
-                        {meta.offer}
-                      </div>
+                      <div className="text-[11px] font-extrabold uppercase tracking-wider text-white">{meta.offer}</div>
                     </div>
                   </div>
                   <div className="p-4">
                     <div className="flex items-center justify-between gap-2">
                       <h3 className="font-display text-base font-extrabold text-swiggy-ink">{name}</h3>
-                      <span className="inline-flex items-center gap-1 rounded-lg bg-swiggy-green px-2 py-0.5 text-[11px] font-extrabold text-white">
-                        ★ {info.avgRating}
-                      </span>
+                      <span className="inline-flex items-center gap-1 rounded-lg bg-swiggy-green px-2 py-0.5 text-[11px] font-extrabold text-white">★ {info.avgRating}</span>
                     </div>
-                    <div className="mt-1 text-xs font-bold text-swiggy-charcoal">
-                      {info.minPrep}–{info.maxPrep} mins prep · {info.count} dishes live
-                    </div>
+                    <div className="mt-1 text-xs font-bold text-swiggy-charcoal">{info.minPrep}–{info.maxPrep} mins · ₹{meta.costForTwo} for two</div>
                     <p className="mt-1 truncate text-xs text-swiggy-slate">{meta.subtitle}</p>
                   </div>
                 </button>
@@ -642,328 +968,201 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
           </div>
         </section>
 
-        {/* Section 4: Swiggy Dish Grid + Right Sticky Cart Sidebar */}
-        <div className="mt-8 grid gap-7 lg:grid-cols-[minmax(0,1fr)_370px]">
+        {/* Dedicated Canteen Outlet Header + Offers Carousel + Collapsible Category Accordions + Sticky Desktop Cart */}
+        <div className="mt-8 grid gap-7 lg:grid-cols-[minmax(0,1fr)_390px]">
           <section>
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h2 className="font-display text-xl font-extrabold text-swiggy-ink sm:text-2xl">
-                  {canteen} Menu
-                </h2>
-                <p className="mt-0.5 text-xs text-swiggy-slate">
-                  Showing {items.length} available dishes · freshly prepared on order
-                </p>
+            {/* Swiggy Dedicated Outlet Header Card */}
+            <div className="rounded-3xl border border-slate-200/80 bg-white p-5 shadow-card">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <div className="text-[10px] font-extrabold uppercase tracking-wider text-swiggy-orange">{currentOutletMeta.tag}</div>
+                  <h2 className="font-display text-2xl font-extrabold text-swiggy-ink">{canteen}</h2>
+                  <p className="mt-0.5 text-xs font-medium text-swiggy-slate">{currentOutletMeta.subtitle}</p>
+                  <div className="mt-2.5 flex flex-wrap items-center gap-3 text-xs font-bold text-swiggy-charcoal">
+                    <span>📍 {outletRoute ? `${Math.round(outletRoute.distance_m)} m away` : 'On campus'}</span>
+                    <span>·</span>
+                    <span>⏱️ {currentOutletStats.minPrep + (outletRoute ? Math.ceil(outletRoute.eta_min) : 2)}–{currentOutletStats.maxPrep + (outletRoute ? Math.ceil(outletRoute.eta_min) : 4)} mins total ETA</span>
+                    <span>·</span>
+                    <span>₹{currentOutletMeta.costForTwo} for two</span>
+                  </div>
+                </div>
+                <div className="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-center">
+                  <div className="text-sm font-extrabold text-swiggy-green">★ {currentOutletStats.avgRating}</div>
+                  <div className="border-t border-slate-200 pt-1 mt-1 text-[10px] font-bold text-swiggy-slate">{currentOutletStats.totalRatings}+ ratings</div>
+                </div>
+              </div>
+
+              {/* Outlet Offers & Coupons Carousel */}
+              {coupons.length > 0 && (
+                <div ref={offersSectionRef} className="mt-4 border-t border-slate-100 pt-4">
+                  <div className="text-[10px] font-extrabold uppercase tracking-wider text-swiggy-slate">Deals &amp; Coupons (click to apply)</div>
+                  <div className="no-scrollbar mt-2 flex gap-2.5 overflow-x-auto pb-1">
+                    {coupons.map((c) => {
+                      const active = appliedCouponCode === c.code;
+                      return (
+                        <button
+                          key={c.code}
+                          type="button"
+                          onClick={() => {
+                            const next = active ? null : c.code;
+                            setAppliedCouponCode(next);
+                            setCouponInput(next ?? '');
+                            setToasts((t) => [{ id: `cp-${c.code}-${Date.now()}`, title: next ? `Coupon ${c.code} Selected` : 'Coupon Removed', message: c.description, tone: 'info' }, ...t.slice(0, 2)]);
+                          }}
+                          className={`shrink-0 rounded-2xl border px-3.5 py-2.5 text-left transition ${
+                            active ? 'border-swiggy-green bg-emerald-50/70' : 'border-slate-200 bg-slate-50/60 hover:border-orange-200 hover:bg-orange-50/40'
+                          }`}
+                        >
+                          <div className="flex items-center gap-1.5 text-xs font-extrabold text-swiggy-ink">
+                            <span className="text-swiggy-orange">🏷️</span>
+                            <span>{c.title}</span>
+                          </div>
+                          <div className="mt-0.5 text-[10px] font-bold uppercase tracking-wider text-swiggy-slate">
+                            USE {c.code} {c.min_order > 0 ? `· ABOVE ₹${c.min_order}` : ''}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Swiggy Filter Chips */}
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <button type="button" onClick={() => setVegOnly((v) => !v)} className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-bold transition ${vegOnly ? 'border-swiggy-green bg-emerald-50 text-swiggy-green' : 'border-slate-200 bg-white text-swiggy-charcoal hover:bg-slate-50'}`}>
+                  <span className="h-2 w-2 rounded-full bg-swiggy-green" /> Pure Veg
+                </button>
+                <button type="button" onClick={() => setFastPrepOnly((v) => !v)} className={`rounded-full border px-3.5 py-1.5 text-xs font-bold transition ${fastPrepOnly ? 'border-swiggy-orange bg-orange-50 text-swiggy-orange' : 'border-slate-200 bg-white text-swiggy-charcoal hover:bg-slate-50'}`}>
+                  Fast Prep (≤4m)
+                </button>
+                <button type="button" onClick={() => setTopRatedOnly((v) => !v)} className={`rounded-full border px-3.5 py-1.5 text-xs font-bold transition ${topRatedOnly ? 'border-swiggy-orange bg-orange-50 text-swiggy-orange' : 'border-slate-200 bg-white text-swiggy-charcoal hover:bg-slate-50'}`}>
+                  Ratings 4.5+
+                </button>
+                <button type="button" onClick={() => setSortLowHigh((v) => !v)} className={`rounded-full border px-3.5 py-1.5 text-xs font-bold transition ${sortLowHigh ? 'border-swiggy-orange bg-orange-50 text-swiggy-orange' : 'border-slate-200 bg-white text-swiggy-charcoal hover:bg-slate-50'}`}>
+                  Cost: Low to High
+                </button>
               </div>
               <select
                 aria-label="Select campus canteen"
                 value={canteen}
-                onChange={(event) => { setCanteen(event.target.value); setCart({}); }}
-                className="rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-extrabold text-swiggy-ink outline-none focus:border-swiggy-orange"
+                onChange={(event) => {
+                  setCanteen(event.target.value);
+                  setCartLines({});
+                  setAppliedCouponCode(null);
+                }}
+                className="rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-extrabold text-swiggy-ink outline-none focus:border-swiggy-orange"
               >
                 {canteens.map((name) => <option key={name}>{name}</option>)}
               </select>
             </div>
 
-            {/* Swiggy Filter Chips */}
-            <div className="mt-4 flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setVegOnly((v) => !v)}
-                className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-bold transition ${
-                  vegOnly ? 'border-swiggy-green bg-emerald-50 text-swiggy-green' : 'border-slate-200 bg-white text-swiggy-charcoal hover:bg-slate-50'
-                }`}
-              >
-                <span className="h-2 w-2 rounded-full bg-swiggy-green" /> Pure Veg
-              </button>
-              <button
-                type="button"
-                onClick={() => setFastPrepOnly((v) => !v)}
-                className={`rounded-full border px-3.5 py-1.5 text-xs font-bold transition ${
-                  fastPrepOnly ? 'border-swiggy-orange bg-orange-50 text-swiggy-orange' : 'border-slate-200 bg-white text-swiggy-charcoal hover:bg-slate-50'
-                }`}
-              >
-                Fast Prep (≤4m)
-              </button>
-              <button
-                type="button"
-                onClick={() => setTopRatedOnly((v) => !v)}
-                className={`rounded-full border px-3.5 py-1.5 text-xs font-bold transition ${
-                  topRatedOnly ? 'border-swiggy-orange bg-orange-50 text-swiggy-orange' : 'border-slate-200 bg-white text-swiggy-charcoal hover:bg-slate-50'
-                }`}
-              >
-                Ratings 4.5+
-              </button>
-              <button
-                type="button"
-                onClick={() => setSortLowHigh((v) => !v)}
-                className={`rounded-full border px-3.5 py-1.5 text-xs font-bold transition ${
-                  sortLowHigh ? 'border-swiggy-orange bg-orange-50 text-swiggy-orange' : 'border-slate-200 bg-white text-swiggy-charcoal hover:bg-slate-50'
-                }`}
-              >
-                Cost: Low to High
-              </button>
-              {(categoryFilter !== 'All' || vegOnly || fastPrepOnly || topRatedOnly || sortLowHigh || searchQuery) && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setCategoryFilter('All');
-                    setVegOnly(false);
-                    setFastPrepOnly(false);
-                    setTopRatedOnly(false);
-                    setSortLowHigh(false);
-                    setSearchQuery('');
-                  }}
-                  className="rounded-full px-3 py-1.5 text-xs font-extrabold text-swiggy-orange hover:underline"
-                >
-                  Reset filters
-                </button>
-              )}
-            </div>
-
             {error && <div role="alert" className="mt-4 rounded-xl bg-red-50 p-3 text-xs font-semibold text-red-700">{error}</div>}
 
-            {/* Swiggy Dish List with Skeleton Loaders */}
+            {/* Collapsible Category Accordions with Dish Descriptions & Allergens */}
             {menuLoading && !menu.length ? (
               <div className="mt-5 space-y-3">
-                {[1, 2, 3, 4].map((idx) => (
-                  <div key={idx} className="h-28 animate-pulse rounded-2xl bg-slate-200/70" />
-                ))}
+                {[1, 2, 3, 4].map((idx) => <div key={idx} className="h-28 animate-pulse rounded-2xl bg-slate-200/70" />)}
               </div>
             ) : (
-              <div className="mt-5 divide-y divide-slate-200/80 overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-card">
-                {items.map((item) => {
-                  const qty = cart[item.id] ?? 0;
+              <div className="mt-5 space-y-4">
+                {categorizedSections.map((sec) => {
+                  const collapsed = Boolean(collapsedSections[sec.title]);
+                  const secId = `menu-sec-${sec.title.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
                   return (
-                    <article key={item.id} className="flex items-center justify-between gap-4 p-5 transition hover:bg-slate-50/70">
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2">
-                          <VegBadge vegetarian={item.vegetarian} />
-                          {item.rating >= 4.6 && (
-                            <span className="text-[11px] font-extrabold text-[#ee9c00]">★ Bestseller</span>
-                          )}
-                        </div>
-                        <h3 className="mt-1.5 font-display text-base font-extrabold text-swiggy-ink">{item.name}</h3>
-                        <div className="mt-1 text-sm font-extrabold text-swiggy-ink">₹{item.price}</div>
-                        <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs font-semibold text-swiggy-slate">
-                          <span className="inline-flex items-center gap-1 font-bold text-swiggy-green">
-                            ★ {item.rating}
-                          </span>
-                          <span>·</span>
-                          <span>{item.category}</span>
-                          <span>·</span>
-                          <span>~{item.prep_minutes ?? 4} mins prep</span>
-                        </div>
-                      </div>
+                    <section key={sec.title} id={secId} className="overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-card">
+                      <button
+                        type="button"
+                        onClick={() => setCollapsedSections((prev) => ({ ...prev, [sec.title]: !collapsed }))}
+                        className="flex w-full items-center justify-between bg-slate-50/70 px-5 py-3.5 text-left transition hover:bg-slate-100/70"
+                      >
+                        <h3 className="font-display text-base font-extrabold text-swiggy-ink">
+                          {sec.title} ({sec.items.length})
+                        </h3>
+                        <span className="text-sm font-extrabold text-swiggy-slate">{collapsed ? '▾' : '▴'}</span>
+                      </button>
 
-                      {/* Swiggy Right-Side Food Artwork Tile + Overlapping ADD / Stepper */}
-                      <div className="relative shrink-0 pb-3">
-                        <FoodArtwork name={item.name} category={item.category} className="h-24 w-28" />
-                        <div className="absolute inset-x-2 bottom-0 flex justify-center">
-                          {qty > 0 ? (
-                            <div className="flex w-24 items-center justify-between rounded-xl border border-emerald-200 bg-white px-2.5 py-1.5 text-sm font-extrabold text-swiggy-green shadow-card">
-                              <button
-                                type="button"
-                                aria-label={`Remove one ${item.name}`}
-                                onClick={() => setCart((value) => ({ ...value, [item.id]: Math.max(0, (value[item.id] ?? 0) - 1) }))}
-                                className="px-1 hover:text-emerald-800"
-                              >
-                                −
-                              </button>
-                              <span>{qty}</span>
-                              <button
-                                type="button"
-                                aria-label={`Add one ${item.name}`}
-                                onClick={() => setCart((value) => ({ ...value, [item.id]: (value[item.id] ?? 0) + 1 }))}
-                                className="px-1 hover:text-emerald-800"
-                              >
-                                +
-                              </button>
-                            </div>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => setCart((value) => ({ ...value, [item.id]: 1 }))}
-                              className="w-24 rounded-xl border border-slate-200 bg-white py-1.5 text-xs font-extrabold uppercase tracking-wider text-swiggy-green shadow-card transition hover:bg-emerald-50"
-                            >
-                              ADD
-                            </button>
-                          )}
+                      {!collapsed && (
+                        <div className="divide-y divide-slate-200/80">
+                          {sec.items.map((item) => {
+                            const qty = quantityForItem(item.id);
+                            const hasCustom = (item.variants?.length ?? 0) > 0 || (item.addons?.length ?? 0) > 0;
+                            return (
+                              <article key={`${sec.title}-${item.id}`} className="flex items-center justify-between gap-4 p-5 transition hover:bg-slate-50/70">
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex items-center gap-2">
+                                    <VegBadge vegetarian={item.vegetarian} />
+                                    {item.rating >= 4.6 && <span className="text-[11px] font-extrabold text-[#ee9c00]">★ Bestseller</span>}
+                                  </div>
+                                  <h4 className="mt-1 font-display text-base font-extrabold text-swiggy-ink">{item.name}</h4>
+                                  <div className="mt-0.5 text-sm font-extrabold text-swiggy-ink">₹{item.price}</div>
+                                  <div className="mt-1 flex flex-wrap items-center gap-2 text-xs font-semibold text-swiggy-slate">
+                                    <span className="inline-flex items-center gap-1 font-bold text-swiggy-green">★ {item.rating} ({item.rating_count ?? 24})</span>
+                                    <span>·</span>
+                                    <span>~{item.prep_minutes ?? 4} mins prep</span>
+                                  </div>
+                                  {item.description && (
+                                    <p className="mt-1.5 line-clamp-2 text-xs text-swiggy-slate">{item.description}</p>
+                                  )}
+                                  {item.allergens && item.allergens.length > 0 && (
+                                    <div className="mt-1.5 flex flex-wrap gap-1">
+                                      {item.allergens.map((al) => (
+                                        <span key={al} className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-swiggy-slate">
+                                          {al}
+                                        </span>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+
+                                <div className="relative shrink-0 pb-4 text-center">
+                                  <FoodArtwork name={item.name} category={item.category} className="h-24 w-28" />
+                                  <div className="absolute inset-x-2 bottom-1 flex justify-center">
+                                    {qty > 0 ? (
+                                      <div className="flex w-24 items-center justify-between rounded-xl border border-emerald-200 bg-white px-2.5 py-1.5 text-sm font-extrabold text-swiggy-green shadow-card">
+                                        <button type="button" aria-label={`Remove one ${item.name}`} onClick={() => decrementLastMatchingItem(item.id)} className="px-1 hover:text-emerald-800">−</button>
+                                        <span>{qty}</span>
+                                        <button type="button" aria-label={`Add one ${item.name}`} onClick={() => handleItemAddClick(item)} className="px-1 hover:text-emerald-800">+</button>
+                                      </div>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleItemAddClick(item)}
+                                        className="w-24 rounded-xl border border-slate-200 bg-white py-1.5 text-xs font-extrabold uppercase tracking-wider text-swiggy-green shadow-card transition hover:bg-emerald-50"
+                                      >
+                                        ADD
+                                      </button>
+                                    )}
+                                  </div>
+                                  {hasCustom && (
+                                    <div className="mt-1 text-[10px] font-semibold text-swiggy-slate">Customisable</div>
+                                  )}
+                                </div>
+                              </article>
+                            );
+                          })}
                         </div>
-                      </div>
-                    </article>
+                      )}
+                    </section>
                   );
                 })}
-
                 {!items.length && (
-                  <div className="p-8 text-center text-xs font-medium text-swiggy-slate">
-                    No matching dishes available at {canteen} right now. Try clearing filters or switching canteen.
+                  <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center text-xs font-medium text-swiggy-slate">
+                    No matching dishes available at {canteen}. Try resetting filters or switching canteen.
                   </div>
                 )}
               </div>
             )}
           </section>
 
-          {/* Swiggy Sticky Cart & Bill Details Sidebar */}
+          {/* Desktop Right Sticky Cart + Past & Live Orders */}
           <aside className="space-y-5">
-            <section className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-card">
-              <div className="flex items-center justify-between border-b border-slate-100 pb-3.5">
-                <div>
-                  <h2 className="font-display text-base font-extrabold text-swiggy-ink">Your Cart</h2>
-                  <p className="text-[11px] font-semibold text-swiggy-slate">{canteen}</p>
-                </div>
-                <span className="rounded-full bg-orange-50 px-3 py-1 text-[11px] font-extrabold text-swiggy-orange">
-                  {count} {count === 1 ? 'item' : 'items'}
-                </span>
-              </div>
-
-              {/* Grouped Optgroup Dropdown + Clickable Swiggy Location Modal */}
-              <div className="mt-4">
-                <div className="flex items-center justify-between text-[10px] font-extrabold uppercase tracking-wider text-swiggy-slate">
-                  <span>Drop-off point ({destinations.length} places)</span>
-                  <button
-                    type="button"
-                    onClick={() => setLocationModalOpen(true)}
-                    className="text-swiggy-orange hover:underline"
-                  >
-                    Browse All →
-                  </button>
-                </div>
-                <select
-                  aria-label="Drop-off point"
-                  value={destination}
-                  onChange={(event) => setDestination(event.target.value)}
-                  className="mt-2 w-full rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-xs font-bold text-swiggy-ink outline-none focus:border-swiggy-orange"
-                >
-                  {groupedDestinations.map((group) => (
-                    <optgroup key={group.label} label={group.label}>
-                      {group.places.map((place) => (
-                        <option key={place} value={place}>{place}</option>
-                      ))}
-                    </optgroup>
-                  ))}
-                </select>
-              </div>
-
-              {utilization?.peak_surge_active && (
-                <label className="mt-3 block text-[10px] font-extrabold uppercase tracking-wider text-amber-800">
-                  Peak-hour delivery slot
-                  <select
-                    value={deliverySlot}
-                    onChange={(event) => setDeliverySlot(event.target.value)}
-                    className="mt-1.5 w-full rounded-xl border border-amber-300 bg-amber-50 px-3 py-2.5 text-xs font-bold normal-case tracking-normal text-amber-950 outline-none"
-                  >
-                    {utilization.delivery_slots.map((slot) => (
-                      <option key={slot.id} value={slot.id}>{slot.label} ({slot.note})</option>
-                    ))}
-                  </select>
-                </label>
-              )}
-
-              {count > 0 && (
-                <div className="mt-4 space-y-2 border-t border-slate-100 pt-3">
-                  {canteenAvailableItems
-                    .filter((item) => (cart[item.id] ?? 0) > 0)
-                    .map((item) => (
-                      <div key={item.id} className="flex items-center justify-between gap-2 text-xs">
-                        <div className="flex min-w-0 items-center gap-2">
-                          <VegBadge vegetarian={item.vegetarian} />
-                          <span className="truncate font-semibold text-swiggy-charcoal">{item.name}</span>
-                        </div>
-                        <div className="flex shrink-0 items-center gap-2">
-                          <span className="font-bold text-swiggy-slate">×{cart[item.id]}</span>
-                          <span className="font-extrabold text-swiggy-ink">₹{item.price * (cart[item.id] ?? 0)}</span>
-                        </div>
-                      </div>
-                    ))}
-                </div>
-              )}
-
-              <div className="mt-4 space-y-2 border-t border-dashed border-slate-200 pt-3 text-xs">
-                <div className="text-[10px] font-extrabold uppercase tracking-wider text-swiggy-slate">Bill Details</div>
-                <div className="flex justify-between text-swiggy-charcoal">
-                  <span>Item Total</span>
-                  <span>₹{subtotal}</span>
-                </div>
-                <div className="flex justify-between text-swiggy-charcoal">
-                  <span>Campus Delivery Fee</span>
-                  <span>₹{count ? 25 : 0}</span>
-                </div>
-                <div className="flex justify-between border-t border-slate-200 pt-2 text-sm font-extrabold text-swiggy-ink">
-                  <span>To Pay</span>
-                  <span>₹{total}</span>
-                </div>
-              </div>
-
-              {activeOrder ? (
-                <div className="mt-4 rounded-2xl border border-orange-200 bg-orange-50/70 p-4 text-xs">
-                  <div className="font-extrabold text-swiggy-ink">Active order #{activeOrder.id} in progress</div>
-                  <p className="mt-1 text-[11px] text-swiggy-charcoal">One person can place only one active order at a time.</p>
-                  <button
-                    type="button"
-                    onClick={() => setTrackerId(activeOrder.id)}
-                    className="mt-3 w-full rounded-xl bg-swiggy-orange px-3 py-2.5 text-xs font-extrabold text-white shadow-sm hover:bg-[#e64800]"
-                  >
-                    {activeOrder.payment_status === 'UNPAID' && (activeOrder.status === 'PLACED' || activeOrder.status === 'AVAILABLE_PENDING_PAYMENT')
-                      ? `Pay ₹${activeOrder.total} / Manage #${activeOrder.id}`
-                      : `Track Order #${activeOrder.id}`}
-                  </button>
-                </div>
-              ) : (
-                <div className="mt-4 space-y-2.5">
-                  <div>
-                    <div className="text-[10px] font-extrabold uppercase tracking-wider text-swiggy-slate">Pay via UPI</div>
-                    <div className="mt-1.5 grid grid-cols-2 gap-1.5">
-                      {paymentOptions.map((opt) => {
-                        const active = selectedUpiOption === opt.id;
-                        return (
-                          <button
-                            key={opt.id}
-                            type="button"
-                            onClick={() => setSelectedUpiOption(opt.id)}
-                            className={`rounded-xl border px-2.5 py-2 text-left text-[11px] font-extrabold transition ${
-                              active ? 'border-swiggy-orange bg-orange-50 text-swiggy-orange' : 'border-slate-200 bg-white text-swiggy-charcoal hover:bg-slate-50'
-                            }`}
-                          >
-                            {opt.label}
-                          </button>
-                        );
-                      })}
-                    </div>
-                    {selectedUpiOption === 'UPI ID' && (
-                      <input
-                        value={customUpiId}
-                        onChange={(event) => setCustomUpiId(event.target.value)}
-                        placeholder="yourname@okicici / @ybl"
-                        className="mt-2 w-full rounded-xl border border-slate-200 px-3 py-2 text-xs outline-none focus:border-swiggy-orange"
-                      />
-                    )}
-                  </div>
-                  <button
-                    disabled={!count || busy}
-                    onClick={() => void placeOrder(true)}
-                    className="w-full rounded-xl bg-swiggy-green py-3.5 text-xs font-extrabold uppercase tracking-wider text-white shadow-sm transition hover:bg-[#158a5e] disabled:cursor-not-allowed disabled:opacity-40"
-                  >
-                    {busy ? 'Opening UPI checkout…' : count ? `PAY ₹${total} WITH ${selectedUpiOption.toUpperCase()}` : `PAY WITH ${selectedUpiOption.toUpperCase()}`}
-                  </button>
-                  <button
-                    disabled={!count || busy}
-                    onClick={() => void placeOrder(false)}
-                    className="w-full rounded-xl border border-slate-200 bg-white py-2.5 text-[11px] font-bold text-swiggy-charcoal transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40"
-                  >
-                    Place order first (pay later)
-                  </button>
-                  <p className="text-center text-[10px] text-swiggy-slate">
-                    {paymentConfig?.mode === 'razorpay'
-                      ? <span className="font-bold text-swiggy-green">Razorpay {paymentConfig.key_mode === 'live' ? 'Live' : 'Test'} Connected</span>
-                      : paymentConfig?.mode === 'direct_upi'
-                        ? <span className="font-bold text-teal-700">Direct UPI ({paymentConfig.merchant_vpa})</span>
-                        : <span className="font-bold text-amber-700">In-App UPI Checkout · Add MERCHANT_UPI_VPA in backend/.env for real QR</span>}
-                  </p>
-                </div>
-              )}
+            <section className="hidden rounded-2xl border border-slate-200/80 bg-white p-5 shadow-card lg:block">
+              <CartPanel {...sharedCartProps} />
             </section>
 
-            {/* Recent Orders Card */}
+            {/* Recent Orders Card with Reorder & Invoice Buttons */}
             <section className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-card">
               <div className="flex items-center justify-between">
                 <h2 className="font-display text-sm font-extrabold text-swiggy-ink">Past &amp; Live Orders</h2>
@@ -973,28 +1172,34 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
               </div>
               <div className="mt-3 space-y-2.5">
                 {orders.map((order) => (
-                  <button
-                    key={order.id}
-                    type="button"
-                    onClick={() => setTrackerId(order.id)}
-                    className="flex w-full items-center justify-between gap-3 rounded-xl border border-slate-100 bg-slate-50/80 p-3 text-left transition hover:border-orange-200 hover:bg-orange-50/50"
-                  >
-                    <span className="min-w-0">
-                      <span className="block truncate text-xs font-extrabold text-swiggy-ink">#{order.id} · {order.canteen}</span>
-                      <span className="mt-1 block truncate text-[11px] text-swiggy-slate">
-                        {order.destination} · {order.payment_status === 'PAID' ? `Paid (${order.payment_app ?? 'UPI'})` : order.payment_status === 'PENDING_VERIFICATION' ? `Verifying UTR ${order.payment_utr ?? ''}` : 'Unpaid'}
+                  <div key={order.id} className="rounded-xl border border-slate-100 bg-slate-50/80 p-3">
+                    <button type="button" onClick={() => setTrackerId(order.id)} className="flex w-full items-center justify-between gap-2 text-left">
+                      <span className="min-w-0">
+                        <span className="block truncate text-xs font-extrabold text-swiggy-ink">#{order.id} · {order.canteen}</span>
+                        <span className="mt-0.5 block truncate text-[11px] text-swiggy-slate">
+                          {order.destination} · ₹{order.grand_total || order.total}
+                        </span>
                       </span>
-                    </span>
-                    <span className={`shrink-0 rounded-full px-2.5 py-1 text-[9px] font-extrabold ${
-                      order.status === 'CANCELLED'
-                        ? 'bg-red-100 text-red-700'
-                        : order.status === 'DELIVERED'
-                          ? 'bg-emerald-100 text-swiggy-green'
-                          : 'bg-orange-100 text-swiggy-orange'
-                    }`}>
-                      {order.status.replaceAll('_', ' ')}
-                    </span>
-                  </button>
+                      <span className={`shrink-0 rounded-full px-2.5 py-1 text-[9px] font-extrabold ${
+                        order.status === 'CANCELLED' ? 'bg-red-100 text-red-700' : order.status === 'DELIVERED' ? 'bg-emerald-100 text-swiggy-green' : 'bg-orange-100 text-swiggy-orange'
+                      }`}>
+                        {order.status.replaceAll('_', ' ')}
+                      </span>
+                    </button>
+                    <div className="mt-2 flex flex-wrap gap-1.5 border-t border-slate-200/60 pt-2">
+                      <button type="button" onClick={() => setTrackerId(order.id)} className="rounded-lg bg-white px-2.5 py-1 text-[10px] font-extrabold text-swiggy-ink border border-slate-200 hover:border-swiggy-orange">
+                        Track / Chat
+                      </button>
+                      <button type="button" onClick={() => setInvoiceOrder(order)} className="rounded-lg bg-white px-2.5 py-1 text-[10px] font-extrabold text-swiggy-charcoal border border-slate-200 hover:bg-slate-100">
+                        🧾 Invoice
+                      </button>
+                      {(order.status === 'DELIVERED' || order.status === 'CANCELLED') && (
+                        <button type="button" onClick={() => reorderPastOrder(order)} className="rounded-lg bg-emerald-50 px-2.5 py-1 text-[10px] font-extrabold text-swiggy-green border border-emerald-200 hover:bg-emerald-100">
+                          ↻ Reorder
+                        </button>
+                      )}
+                    </div>
+                  </div>
                 ))}
                 {!orders.length && <p className="py-3 text-xs text-swiggy-slate">Your placed orders will appear here.</p>}
               </div>
@@ -1002,30 +1207,20 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
           </aside>
         </div>
 
-        {/* Section 5: Lazy-loaded Live Campus 3D Map & GPS Tracking */}
+        {/* Live 3D Campus Map & GPS Tracking */}
         <section className="mt-8 rounded-2xl border border-slate-200/80 bg-white p-5 shadow-card">
           <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
             <div>
-              <div className="text-[10px] font-extrabold uppercase tracking-[.16em] text-swiggy-orange">
-                Live campus map &amp; GPS tracking
-              </div>
+              <div className="text-[10px] font-extrabold uppercase tracking-[.16em] text-swiggy-orange">Live campus map &amp; GPS tracking</div>
               <h2 className="mt-0.5 font-display text-lg font-extrabold text-swiggy-ink">
-                {activeOrder
-                  ? `Order #${activeOrder.id}: ${activeOrder.canteen} → ${activeOrder.destination}`
-                  : `Route Preview: ${canteen} → ${destination}`}
+                {activeOrder ? `Order #${activeOrder.id}: ${activeOrder.canteen} → ${activeOrder.destination}` : `Route Preview: ${canteen} → ${destination}`}
               </h2>
               <p className="mt-0.5 text-xs font-semibold text-swiggy-slate">
-                {activeOrder
-                  ? describeOrderTelemetry(activeOrder, activeRider)
-                  : 'All 5 campus riders and road-snapped delivery routes stream live via WebSocket.'}
+                {activeOrder ? describeOrderTelemetry(activeOrder, activeRider) : 'All 5 campus riders and road-snapped delivery routes stream live via WebSocket.'}
               </p>
             </div>
             {activeOrder && (
-              <button
-                type="button"
-                onClick={() => setTrackerId(activeOrder.id)}
-                className="rounded-xl bg-swiggy-orange px-4 py-2.5 text-xs font-extrabold text-white shadow-sm hover:bg-[#e64800]"
-              >
+              <button type="button" onClick={() => setTrackerId(activeOrder.id)} className="rounded-xl bg-swiggy-orange px-4 py-2.5 text-xs font-extrabold text-white shadow-sm hover:bg-[#e64800]">
                 Open Full Order Tracker
               </button>
             )}
@@ -1042,13 +1237,97 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
         </section>
       </div>
 
+      {/* Floating MENU Quick-Jump Button */}
+      {categorizedSections.length > 0 && (
+        <div className="fixed bottom-20 right-4 z-30 lg:bottom-6 lg:right-6">
+          {menuJumpOpen && (
+            <div className="mb-2 w-56 rounded-2xl border border-slate-200 bg-swiggy-ink p-3 text-white shadow-2xl">
+              <div className="mb-2 text-[10px] font-extrabold uppercase tracking-wider text-swiggy-orange">Jump to Section</div>
+              <div className="space-y-1">
+                {categorizedSections.map((sec) => {
+                  const secId = `menu-sec-${sec.title.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
+                  return (
+                    <button
+                      key={sec.title}
+                      type="button"
+                      onClick={() => {
+                        setCollapsedSections((prev) => ({ ...prev, [sec.title]: false }));
+                        setMenuJumpOpen(false);
+                        document.getElementById(secId)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                      }}
+                      className="flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-xs font-bold hover:bg-white/10"
+                    >
+                      <span className="truncate">{sec.title}</span>
+                      <span className="text-swiggy-orange">{sec.items.length}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+          <button
+            type="button"
+            onClick={() => setMenuJumpOpen((v) => !v)}
+            className="rounded-full bg-swiggy-ink px-5 py-3 text-xs font-extrabold tracking-wider text-white shadow-2xl ring-2 ring-white hover:bg-slate-800"
+          >
+            🍴 MENU
+          </button>
+        </div>
+      )}
+
+      {/* Swiggy Sticky Bottom Green Cart Bar on Mobile/Tablet */}
+      {count > 0 && !cartDrawerOpen && !trackerOrder && !pendingCheckout && (
+        <div className="fixed inset-x-0 bottom-0 z-40 border-t border-emerald-600/20 bg-swiggy-green px-4 py-3 text-white shadow-2xl lg:hidden">
+          <div className="mx-auto flex max-w-[1280px] items-center justify-between gap-3">
+            <div className="text-xs">
+              <div className="font-extrabold">
+                {count} {count === 1 ? 'Item' : 'Items'} | ₹{effectiveBill.to_pay}
+              </div>
+              <div className="text-[10px] text-white/90">From {canteen} · Extra charges/savings inside</div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setCartDrawerOpen(true)}
+              className="rounded-xl bg-white px-4 py-2 text-xs font-extrabold uppercase tracking-wider text-swiggy-green shadow-sm"
+            >
+              VIEW CART →
+            </button>
+          </div>
+        </div>
+      )}
+
       <LocationModal
         open={locationModalOpen}
         places={destinations}
+        destinationCoords={destinationCoords}
         selected={destination}
-        onSelect={setDestination}
+        savedAddresses={profile?.saved_addresses}
+        onSaveAddress={async (payload) => {
+          await saveAddressApi(session.token, payload);
+          await refreshProfile();
+        }}
+        onDeleteAddress={async (addrId) => {
+          await deleteAddressApi(session.token, addrId);
+          await refreshProfile();
+        }}
+        onSelect={(place, note) => {
+          setDestination(place);
+          setActiveLocationLabel(place);
+          if (note) setDeliveryInstructions(note);
+        }}
         onClose={() => setLocationModalOpen(false)}
       />
+
+      {customizingItem && (
+        <DishCustomizeModal
+          key={customizingItem.id}
+          item={customizingItem}
+          onAdd={(item, variantLabel, addons) => addLineToCart(item, variantLabel, addons, 1)}
+          onClose={() => setCustomizingItem(null)}
+        />
+      )}
+
+      <CartDrawer open={cartDrawerOpen} onClose={() => setCartDrawerOpen(false)} {...sharedCartProps} />
 
       {trackerOrder && (
         <OrderTrackerModal
@@ -1059,15 +1338,40 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
           live={live}
           onClose={() => setTrackerId(null)}
           onRefresh={onRefresh}
+          onOpenInvoice={(ord) => setInvoiceOrder(ord)}
+          onOpenSupport={(oid) => {
+            setSupportOrderId(oid);
+            setSupportModalOpen(true);
+          }}
+          onReorder={reorderPastOrder}
         />
       )}
+
+      <InvoiceModal order={invoiceOrder} onClose={() => setInvoiceOrder(null)} />
+
+      <SupportModal
+        open={supportModalOpen}
+        token={session.token}
+        orders={orders}
+        initialOrderId={supportOrderId}
+        onClose={() => setSupportModalOpen(false)}
+      />
+
       {pendingCheckout && (
         <UpiPaymentModal
           order={pendingCheckout.order}
           paymentSession={pendingCheckout.paymentSession}
           busy={busy}
           initialApp={selectedUpiOption === 'UPI ID' ? 'Google Pay' : selectedUpiOption}
-          initialTab={selectedUpiOption === 'UPI ID' ? 'vpa' : 'apps'}
+          initialTab={
+            paymentChannel === 'card'
+              ? 'card'
+              : paymentChannel === 'netbanking'
+                ? 'netbanking'
+                : selectedUpiOption === 'UPI ID'
+                  ? 'vpa'
+                  : 'apps'
+          }
           initialUpiId={customUpiId}
           onConfirm={confirmSandboxPayment}
           onSubmitUtr={submitDirectUtr}
