@@ -36,6 +36,12 @@ export default function App() {
   const [orders, setOrders] = useState<Order[]>([]);
   const [campus, setCampus] = useState<CampusGeoJSON | null>(null);
   const [pageError, setPageError] = useState('');
+  const [navSignal, setNavSignal] = useState<{ id: number; target: 'location' | 'cart' | 'support' | 'offers' | 'search' } | null>(null);
+  const [studentMeta, setStudentMeta] = useState<{ locationLabel: string; cartCount: number; walletBalance: number }>({
+    locationLabel: 'Amritam Gate',
+    cartCount: 0,
+    walletBalance: 150,
+  });
   const { snapshot, connected, liveError, sendLocation } = useLive(session?.token ?? null, campus);
 
   const navigate = useCallback((nextPath: string, replace = false) => {
@@ -164,23 +170,81 @@ export default function App() {
               </span>
             </button>
 
-            <div className="hidden items-center gap-2 border-l border-slate-200 pl-5 md:flex">
-              <span className="text-xs font-extrabold text-swiggy-ink underline decoration-2 underline-offset-4">
-                Amrita Vishwa Vidyapeetham
-              </span>
-              <span className="text-xs font-medium text-swiggy-slate">Ettimadai Campus, Coimbatore</span>
-              <span className="text-xs font-extrabold text-swiggy-orange">▾</span>
-            </div>
+            {session.role === 'STUDENT' ? (
+              <button
+                type="button"
+                onClick={() => setNavSignal({ id: Date.now(), target: 'location' })}
+                className="hidden items-center gap-2 rounded-xl border-l border-slate-200 pl-5 pr-2 py-1.5 text-left transition hover:bg-orange-50/70 md:flex"
+              >
+                <span className="max-w-[170px] truncate text-xs font-extrabold text-swiggy-ink underline decoration-2 underline-offset-4">
+                  {studentMeta.locationLabel}
+                </span>
+                <span className="text-xs font-medium text-swiggy-slate">Amrita Ettimadai</span>
+                <span className="text-xs font-extrabold text-swiggy-orange">▾</span>
+              </button>
+            ) : (
+              <div className="hidden items-center gap-2 border-l border-slate-200 pl-5 md:flex">
+                <span className="text-xs font-extrabold text-swiggy-ink underline decoration-2 underline-offset-4">
+                  Amrita Vishwa Vidyapeetham
+                </span>
+                <span className="text-xs font-medium text-swiggy-slate">Ettimadai Campus, Coimbatore</span>
+                <span className="text-xs font-extrabold text-swiggy-orange">▾</span>
+              </div>
+            )}
           </div>
 
-          <div className="flex items-center gap-3 sm:gap-5">
+          <div className="flex items-center gap-2 sm:gap-4">
+            {session.role === 'STUDENT' && (
+              <nav aria-label="Student quick links" className="hidden items-center gap-1 lg:flex">
+                <button
+                  type="button"
+                  onClick={() => setNavSignal({ id: Date.now(), target: 'search' })}
+                  className="rounded-lg px-2.5 py-1.5 text-xs font-bold text-swiggy-ink hover:text-swiggy-orange"
+                >
+                  🔍 Search
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setNavSignal({ id: Date.now(), target: 'offers' })}
+                  className="rounded-lg px-2.5 py-1.5 text-xs font-bold text-swiggy-ink hover:text-swiggy-orange"
+                >
+                  🏷️ Offers
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setNavSignal({ id: Date.now(), target: 'support' })}
+                  className="rounded-lg px-2.5 py-1.5 text-xs font-bold text-swiggy-ink hover:text-swiggy-orange"
+                >
+                  🛟 Help
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setNavSignal({ id: Date.now(), target: 'cart' })}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-50 px-3 py-1.5 text-xs font-extrabold text-swiggy-green hover:bg-emerald-100"
+                >
+                  <span>🛒 Cart</span>
+                  {studentMeta.cartCount > 0 && (
+                    <span className="rounded-full bg-swiggy-green px-1.5 py-0.5 text-[10px] text-white">
+                      {studentMeta.cartCount}
+                    </span>
+                  )}
+                </button>
+              </nav>
+            )}
+
             <div className="hidden items-center gap-2 rounded-full border border-slate-200 bg-slate-50 px-3 py-1.5 text-[11px] font-bold text-swiggy-charcoal sm:flex">
               <span className={`h-2 w-2 rounded-full ${connected ? 'animate-pulse bg-swiggy-green' : 'bg-amber-500'}`} />
-              <span>{connected ? 'Live GPS & Orders' : 'Reconnecting…'}</span>
+              <span>{connected ? 'Live GPS' : 'Reconnecting…'}</span>
             </div>
 
+            {session.role === 'STUDENT' && (
+              <span className="hidden rounded-full bg-orange-50 px-2.5 py-1 text-[11px] font-extrabold text-swiggy-orange sm:inline-flex">
+                ₹{studentMeta.walletBalance} Wallet
+              </span>
+            )}
+
             {activeOrdersCount > 0 && (
-              <span className="hidden rounded-full bg-orange-50 px-3 py-1.5 text-[11px] font-extrabold text-swiggy-orange md:inline-flex">
+              <span className="hidden rounded-full bg-orange-50 px-3 py-1.5 text-[11px] font-extrabold text-swiggy-orange xl:inline-flex">
                 {activeOrdersCount} Active
               </span>
             )}
@@ -234,7 +298,17 @@ export default function App() {
           </div>
         ) : (
           <>
-            {session.role === 'STUDENT' && <StudentDashboard session={session} orders={orders} campus={campus} live={snapshot} onRefresh={refreshOrders} />}
+            {session.role === 'STUDENT' && (
+              <StudentDashboard
+                session={session}
+                orders={orders}
+                campus={campus}
+                live={snapshot}
+                navSignal={navSignal}
+                onHeaderMeta={setStudentMeta}
+                onRefresh={refreshOrders}
+              />
+            )}
             {session.role === 'CANTEEN' && <CanteenDashboard session={session} orders={orders} live={snapshot} onRefresh={refreshOrders} />}
             {session.role === 'RIDER' && <RiderDashboard session={session} orders={orders} campus={campus} live={snapshot} liveError={liveError} sendLocation={sendLocation} onRefresh={refreshOrders} />}
             {session.role === 'ADMIN' && <AdminDashboard session={session} orders={orders} campus={campus} live={snapshot} onRefresh={refreshOrders} />}

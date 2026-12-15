@@ -17,6 +17,7 @@ from auth import ACCOUNTS  # noqa: E402
 from db import DEFAULT_MENU  # noqa: E402
 from models import CreateOrderRequest, OrderItemInput, OrderStatus, VerifyPaymentRequest  # noqa: E402
 from offers import PREORDER_SLOTS  # noqa: E402
+from store import reset_parity_memory  # noqa: E402
 
 
 class FakePreorderSim:
@@ -48,41 +49,40 @@ class FakePreorderSim:
 class OffersAndPreorderTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         main.orders.clear()
+        reset_parity_memory()
         main.dispatcher.reset_for_tests()
         main.menu[:] = [dict(item) for item in DEFAULT_MENU]
         main.simulator = FakePreorderSim()
 
-    async def test_offers_catalog_and_first_order_coupon(self) -> None:
+    async def test_offers_catalog_and_min_subtotal_validation(self) -> None:
         student = ACCOUNTS["CB.SC.U4AIE24220"]
         offers_res = await main.get_offers(account=student)
         codes = {o["code"] for o in offers_res["offers"]}
-        self.assertEqual(codes, {"CAMPUSFIRST", "TEA10", "AMRITA20", "FEAST50"})
-        self.assertTrue(offers_res["first_order_eligible"])
+        self.assertEqual(codes, {"WELCOME50", "CAMPUSFREE", "AMRITA20", "LATEEXAM15", "FEAST50"})
         self.assertEqual(offers_res["preorder_min_subtotal"], 200)
 
-        # First order gets 25 INR off delivery via CAMPUSFIRST (Veg Sandwich = 45 + 25 - 25 = 45)
+        # Item 4 = Veg Sandwich (45 INR) + CAMPUSFREE frees 25 INR delivery; bill = 45 + 5(pkg) + 2(gst) = 52
         order = await main.create_order(
             CreateOrderRequest(
                 canteen="Main Canteen",
                 destination="Amritam Gate",
-                coupon_code="CAMPUSFIRST",
+                coupon_code="CAMPUSFREE",
                 items=[OrderItemInput(item_id=4, quantity=1)],
             ),
             account=student,
         )
         self.assertEqual(order["subtotal"], 45)
-        self.assertEqual(order["discount_amount"], 25)
-        self.assertEqual(order["coupon_code"], "CAMPUSFIRST")
-        self.assertEqual(order["total"], 45)
+        self.assertEqual(order["delivery_fee"], 0)
+        self.assertEqual(order["coupon_code"], "CAMPUSFREE")
+        self.assertEqual(order["grand_total"], 52)
 
-        # Simulate completion of first order -> CAMPUSFIRST cannot be reused on second order
-        main.orders[order["id"]]["status"] = OrderStatus.DELIVERED.value
+        # FEAST50 requires subtotal > 200 (min_order=201) -> 422 on 45 INR order
         with self.assertRaises(HTTPException) as ctx:
             await main.create_order(
                 CreateOrderRequest(
                     canteen="Main Canteen",
                     destination="Amritam Gate",
-                    coupon_code="CAMPUSFIRST",
+                    coupon_code="FEAST50",
                     items=[OrderItemInput(item_id=4, quantity=1)],
                 ),
                 account=student,
@@ -123,7 +123,8 @@ class OffersAndPreorderTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(preorder["preorder_slot"], PREORDER_SLOTS[1])
             self.assertEqual(preorder["subtotal"], 240)
             self.assertEqual(preorder["discount_amount"], 50)
-            self.assertEqual(preorder["total"], 215)  # 240 + 25 - 50
+            # 240 + 5(pkg) + 25(del) + 12(gst 5%) - 50(FEAST50) = 232
+            self.assertEqual(preorder["grand_total"], 232)
 
             ses = await main.create_order_payment(preorder["id"], account=student)
             paid = await main.verify_order_payment(

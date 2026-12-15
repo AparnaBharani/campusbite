@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { along, length, lineString } from '@turf/turf';
-import { api, simulateRiderDrop } from '../api';
+import { api, listOrderMessages, listReviewsApi, sendOrderMessage, simulateRiderDrop } from '../api';
 import { createCampusRouter } from '../campusRouting';
 import { notifyBrowser, playNotificationChime, requestNotificationPermission } from '../notifications';
-import type { CampusGeoJSON, LiveSnapshot, Order, RiderLocationMessage, Session } from '../types';
+import type { CampusGeoJSON, LiveSnapshot, Order, OrderMessage, OrderReview, RiderLocationMessage, Session } from '../types';
 import LazyCampus3DMap from './LazyCampus3DMap';
 import { formatDurationSec, formatPrepClock } from './SwiggyBrand';
 import ToastStack, { type ToastItem } from './ToastStack';
@@ -16,6 +16,9 @@ export default function RiderDashboard({ session, orders, campus, live, liveErro
   const [gpsSharing, setGpsSharing] = useState(false); const [simulating, setSimulating] = useState(false);
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [messages, setMessages] = useState<OrderMessage[]>([]);
+  const [chatText, setChatText] = useState('');
+  const [reviews, setReviews] = useState<OrderReview[]>([]);
   const seenAssignmentsRef = useRef<Set<string>>(new Set());
   const gpsWatchRef = useRef<number | null>(null); const simulationTimerRef = useRef<number | null>(null);
   const activeOrders = orders.filter((item) => item.rider_id === session.rider_id && active.has(item.status));
@@ -38,6 +41,31 @@ export default function RiderDashboard({ session, orders, campus, live, liveErro
   }, [activeOrders, soundEnabled]);
   const myRider = live?.riders.find((rider) => rider.id === session.rider_id);
   const riderName = session.name.split(' (')[0];
+
+  useEffect(() => {
+    if (session.rider_id) {
+      listReviewsApi(session.token, { rider_id: session.rider_id }).then(setReviews).catch(() => {});
+    }
+  }, [session.token, session.rider_id]);
+
+  useEffect(() => {
+    if (!order?.id) {
+      setMessages([]);
+      return;
+    }
+    listOrderMessages(order.id, session.token).then(setMessages).catch(() => {});
+  }, [order?.id, session.token, live?.timestamp]);
+
+  async function replyToStudent(text: string) {
+    if (!order || !text.trim()) return;
+    try {
+      const sent = await sendOrderMessage(order.id, session.token, text.trim());
+      setMessages((prev) => [...prev, sent]);
+      setChatText('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not send chat message');
+    }
+  }
   const campusRoute = useMemo(
     () => campus && order ? createCampusRouter(campus)(order.canteen, order.destination) : null,
     [campus, order?.canteen, order?.destination],
@@ -186,6 +214,11 @@ export default function RiderDashboard({ session, orders, campus, live, liveErro
           <span className={`rounded-full px-3.5 py-1.5 text-[11px] font-extrabold ${order ? 'bg-swiggy-orange text-white' : 'bg-swiggy-green text-white'}`}>
             {myRider?.status?.replaceAll('_', ' ') ?? 'AVAILABLE'}
           </span>
+          {reviews.length > 0 && (
+            <span className="rounded-full bg-white/15 px-3 py-1.5 text-[11px] font-extrabold text-amber-200">
+              ★ {(reviews.reduce((s, r) => s + r.rider_rating, 0) / reviews.length).toFixed(1)} ({reviews.length})
+            </span>
+          )}
         </div>
       </div>
 
@@ -280,7 +313,48 @@ export default function RiderDashboard({ session, orders, campus, live, liveErro
                 </div>
               )}
               <div className="mt-4 border-t border-slate-100 pt-4 text-xs font-semibold text-swiggy-charcoal">
-                {order.items.map((item) => <div key={item.item_id} className="flex justify-between py-1"><span>{item.name} × {item.quantity}</span><span>₹{item.unit_price * item.quantity}</span></div>)}
+                {order.items.map((item, idx) => <div key={`${item.item_id}-${idx}`} className="flex justify-between py-1"><span>{item.name}{item.variant_label ? ` (${item.variant_label})` : ''} × {item.quantity}</span><span>₹{item.unit_price * item.quantity}</span></div>)}
+              </div>
+              {(order.payment_mode === 'cod' && order.payment_status !== 'PAID') && (
+                <div className="mt-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] font-extrabold text-amber-950">
+                  💵 Collect ₹{order.total} Cash / UPI on handover
+                </div>
+              )}
+              {(order.delivery_instructions || order.no_contact_delivery) && (
+                <div className="mt-2 rounded-xl bg-slate-50 px-3 py-2 text-[11px] font-bold text-swiggy-charcoal">
+                  {order.no_contact_delivery ? '📦 No-contact drop-off · ' : ''}{order.delivery_instructions ?? 'Drop safely at entrance'}
+                </div>
+              )}
+              <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs">
+                <div className="font-extrabold text-swiggy-ink">Student Chat (#{order.id})</div>
+                {messages.length > 0 && (
+                  <div className="mt-2 max-h-28 space-y-1 overflow-y-auto rounded-lg bg-white p-2 border border-slate-100">
+                    {messages.map((m) => (
+                      <div key={m.id} className="text-[11px]">
+                        <strong className={m.sender_role === 'RIDER' ? 'text-swiggy-green' : 'text-swiggy-orange'}>{m.sender_name}:</strong> {m.body}
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <div className="mt-2 flex flex-wrap gap-1">
+                  {['Reached hostel gate', 'Calling on arrival', '5 mins away'].map((q) => (
+                    <button key={q} type="button" onClick={() => void replyToStudent(q)} className="rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-bold hover:border-swiggy-orange">
+                      {q}
+                    </button>
+                  ))}
+                </div>
+                <div className="mt-2 flex gap-1.5">
+                  <input
+                    value={chatText}
+                    onChange={(e) => setChatText(e.target.value)}
+                    onKeyDown={(e) => e.key === 'Enter' && void replyToStudent(chatText)}
+                    placeholder="Reply to student…"
+                    className="flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-swiggy-orange"
+                  />
+                  <button type="button" onClick={() => void replyToStudent(chatText)} className="rounded-lg bg-swiggy-ink px-3 py-1.5 text-[11px] font-extrabold text-white">
+                    Send
+                  </button>
+                </div>
               </div>
               <button disabled={busy} onClick={() => void dropDelivery()} className="mt-4 w-full rounded-xl border border-red-200 bg-red-50 py-2.5 text-xs font-extrabold text-red-700 hover:bg-red-100 disabled:opacity-50">
                 Simulate Rider Drop / Breakdown

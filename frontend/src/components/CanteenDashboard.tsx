@@ -6,11 +6,12 @@ import {
   createMenuItem,
   deleteMenuItem,
   getMenu,
+  listReviewsApi,
   markOrderReady,
   updateMenuItem,
 } from '../api';
 import { notifyBrowser, playNotificationChime, requestNotificationPermission } from '../notifications';
-import type { CancelReason, LiveSnapshot, MenuItem, Order, Session } from '../types';
+import type { CancelReason, LiveSnapshot, MenuItem, Order, OrderReview, Session } from '../types';
 import { FoodArtwork } from './FoodArtwork';
 import ToastStack, { type ToastItem } from './ToastStack';
 
@@ -40,6 +41,7 @@ export default function CanteenDashboard({ session, orders, live, onRefresh }: P
   const [notice, setNotice] = useState('');
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [reviews, setReviews] = useState<OrderReview[]>([]);
   const seenOrderIdsRef = useRef<Set<string> | null>(null);
   const seenUtrIdsRef = useRef<Set<string>>(new Set());
 
@@ -77,6 +79,10 @@ export default function CanteenDashboard({ session, orders, live, onRefresh }: P
   useEffect(() => {
     if (live?.menu) setMenu(live.menu);
   }, [live?.menu]);
+
+  useEffect(() => {
+    listReviewsApi(session.token, { canteen: filter }).then(setReviews).catch(() => {});
+  }, [session.token, filter, tab, orders.length]);
 
   const canteenOrders = useMemo(() => orders.filter((order) => order.canteen === filter), [orders, filter]);
 
@@ -570,8 +576,16 @@ export default function CanteenDashboard({ session, orders, live, onRefresh }: P
                       {new Date(order.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                     </div>
                     <div className="mt-3 text-xs font-semibold text-slate-700">
-                      {order.items.map((item) => `${item.name} × ${item.quantity}`).join(' · ')}
+                      {order.items.map((item) => {
+                        const custom = [item.variant_label, ...(item.addons ?? []).map((a) => a.name)].filter(Boolean).join(', ');
+                        return `${item.name}${custom ? ` (${custom})` : ''} × ${item.quantity}`;
+                      }).join(' · ')}
                     </div>
+                    {order.cooking_instructions && (
+                      <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] font-bold text-amber-950">
+                        Kitchen Note: {order.cooking_instructions}
+                      </div>
+                    )}
                   </div>
                   <div className="text-right">
                     <span
@@ -582,6 +596,11 @@ export default function CanteenDashboard({ session, orders, live, onRefresh }: P
                       {order.status.replaceAll('_', ' ')}
                     </span>
                     <div className="mt-2 text-sm font-extrabold">₹{order.total}</div>
+                    {order.payment_mode === 'cod' && order.payment_status !== 'PAID' && (
+                      <div className="mt-1 text-[10px] font-extrabold text-amber-700">
+                        💵 CASH ON DELIVERY (₹{order.total})
+                      </div>
+                    )}
                     {order.payment_status === 'PAID' && (
                       <div className="mt-1 text-[10px] font-extrabold text-emerald-700">
                         ✓ PAID TO {order.paid_to?.toUpperCase()}
@@ -1275,6 +1294,39 @@ export default function CanteenDashboard({ session, orders, live, onRefresh }: P
               </div>
             ) : (
               <p className="mt-2 text-xs text-slate-500">No active destination distribution yet.</p>
+            )}
+          </section>
+
+          <section className="rounded-2xl border border-slate-100 bg-white p-5 shadow-card lg:col-span-2">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-base font-extrabold">Customer Feedback &amp; Ratings · {filter}</h2>
+              <span className="rounded-full bg-emerald-50 px-3 py-1 text-xs font-extrabold text-swiggy-green">
+                {reviews.length
+                  ? `★ ${(reviews.reduce((s, r) => s + r.food_rating, 0) / reviews.length).toFixed(1)} (${reviews.length} reviews)`
+                  : 'No reviews yet'}
+              </span>
+            </div>
+            {reviews.length > 0 ? (
+              <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                {reviews.slice(0, 9).map((rev) => (
+                  <div key={rev.order_id} className="rounded-xl border border-slate-100 bg-slate-50/70 p-3.5 text-xs">
+                    <div className="flex items-center justify-between font-extrabold">
+                      <span>Order #{rev.order_id}</span>
+                      <span className="text-swiggy-green">{rev.food_rating}★ Food</span>
+                    </div>
+                    {rev.tags.length > 0 && (
+                      <div className="mt-1.5 flex flex-wrap gap-1">
+                        {rev.tags.map((tag) => (
+                          <span key={tag} className="rounded bg-white px-2 py-0.5 text-[10px] font-bold text-slate-600">{tag}</span>
+                        ))}
+                      </div>
+                    )}
+                    {rev.comment && <p className="mt-1.5 text-slate-700">&ldquo;{rev.comment}&rdquo;</p>}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="mt-3 text-xs text-slate-500">Post-delivery food ratings and comments from students will appear here.</p>
             )}
           </section>
         </div>

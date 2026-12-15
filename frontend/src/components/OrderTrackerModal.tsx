@@ -1,12 +1,42 @@
-import { useState } from 'react';
-import { api, createOrderPayment, submitOrderUtr, verifyOrderPayment } from '../api';
+import { useEffect, useState } from 'react';
+import {
+  api,
+  createOrderPayment,
+  listOrderMessages,
+  listReviewsApi,
+  payOrderCod,
+  sendOrderMessage,
+  submitOrderReview,
+  submitOrderUtr,
+  verifyOrderPayment,
+} from '../api';
 import { openRazorpayCheckout } from '../razorpay';
-import type { CampusGeoJSON, LiveSnapshot, Order, PaymentOrderSession, SubmitUtrPayload, VerifyPaymentPayload } from '../types';
+import type {
+  CampusGeoJSON,
+  LiveSnapshot,
+  Order,
+  OrderMessage,
+  OrderReview,
+  PaymentOrderSession,
+  SubmitUtrPayload,
+  VerifyPaymentPayload,
+} from '../types';
 import LazyCampus3DMap from './LazyCampus3DMap';
 import { describeOrderTelemetry, formatDurationSec, formatPrepClock } from './SwiggyBrand';
 import UpiPaymentModal from './UpiPaymentModal';
 
-interface Props { token: string; order: Order; orders: Order[]; campus: CampusGeoJSON | null; live: LiveSnapshot | null; onClose: () => void; onRefresh: () => Promise<void> }
+interface Props {
+  token: string;
+  order: Order;
+  orders: Order[];
+  campus: CampusGeoJSON | null;
+  live: LiveSnapshot | null;
+  onClose: () => void;
+  onRefresh: () => Promise<void>;
+  onOpenInvoice?: (order: Order) => void;
+  onOpenSupport?: (orderId: string) => void;
+  onReorder?: (order: Order) => void;
+}
 const steps = [
   { label: 'Order placed' },
   { label: 'Food confirmed' },
@@ -19,11 +49,32 @@ const steps = [
   { label: 'Delivered' },
 ];
 
-export default function OrderTrackerModal({ token, order, orders, campus, live, onClose, onRefresh }: Props) {
+export default function OrderTrackerModal({ token, order, orders, campus, live, onClose, onRefresh, onOpenInvoice, onOpenSupport, onReorder }: Props) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [sandboxSession, setSandboxSession] = useState<PaymentOrderSession | null>(null);
+  const [messages, setMessages] = useState<OrderMessage[]>([]);
+  const [chatInput, setChatInput] = useState('');
+  const [callRevealed, setCallRevealed] = useState(false);
+  const [existingReview, setExistingReview] = useState<OrderReview | null>(null);
+  const [foodRating, setFoodRating] = useState(5);
+  const [riderRating, setRiderRating] = useState(5);
+  const [reviewTags, setReviewTags] = useState<string[]>(['Hot & Fresh']);
+  const [reviewComment, setReviewComment] = useState('');
+  const [reviewNotice, setReviewNotice] = useState('');
   const liveRider = order.rider_id ? live?.riders.find((r) => r.id === order.rider_id) : null;
+
+  useEffect(() => {
+    if (!order.rider_id) return;
+    listOrderMessages(order.id, token).then(setMessages).catch(() => {});
+  }, [order.id, order.rider_id, token, live?.timestamp]);
+
+  useEffect(() => {
+    if (order.status !== 'DELIVERED') return;
+    listReviewsApi(token)
+      .then((all) => setExistingReview(all.find((r) => r.order_id === order.id) ?? null))
+      .catch(() => {});
+  }, [order.id, order.status, token]);
 
   const progress = order.status === 'CANCELLED'
     ? -1
@@ -110,7 +161,50 @@ export default function OrderTrackerModal({ token, order, orders, campus, live, 
     }
   }
 
-  const canPayNow = order.payment_status === 'UNPAID' && (order.status === 'PLACED' || order.status === 'AVAILABLE_PENDING_PAYMENT');
+  async function selectCod() {
+    setBusy(true); setError('');
+    try {
+      await payOrderCod(order.id, token);
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not switch to Cash on Delivery');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function postChat(text: string) {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    try {
+      const sent = await sendOrderMessage(order.id, token, trimmed);
+      setMessages((prev) => [...prev, sent]);
+      setChatInput('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not send message');
+    }
+  }
+
+  async function submitReview() {
+    setBusy(true); setError('');
+    try {
+      const saved = await submitOrderReview(order.id, token, {
+        food_rating: foodRating,
+        rider_rating: riderRating,
+        tags: reviewTags,
+        comment: reviewComment,
+      });
+      setExistingReview(saved);
+      setReviewNotice('Thanks! Your ratings updated the canteen score.');
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not submit review');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const canPayNow = order.payment_status === 'UNPAID' && order.payment_mode !== 'cod' && (order.status === 'PLACED' || order.status === 'AVAILABLE_PENDING_PAYMENT');
   return (
     <div className="fixed inset-0 z-50 grid place-items-center bg-swiggy-ink/60 p-3 backdrop-blur-sm" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
       <section role="dialog" aria-modal="true" aria-labelledby="tracker-title" className="flex max-h-[94vh] w-full max-w-5xl flex-col overflow-hidden rounded-3xl bg-white shadow-2xl">
@@ -123,11 +217,51 @@ export default function OrderTrackerModal({ token, order, orders, campus, live, 
           <button onClick={onClose} aria-label="Close tracker" className="grid h-9 w-9 place-items-center rounded-full bg-white/10 text-xl text-white hover:bg-white/20">×</button>
         </header>
         <div className="space-y-5 overflow-y-auto p-5 sm:p-7">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {onOpenInvoice && (
+                <button
+                  type="button"
+                  onClick={() => onOpenInvoice(order)}
+                  className="rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-extrabold text-swiggy-ink hover:bg-slate-50"
+                >
+                  🧾 Tax Invoice
+                </button>
+              )}
+              {onReorder && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onReorder(order);
+                    onClose();
+                  }}
+                  className="rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs font-extrabold text-swiggy-green hover:bg-emerald-100"
+                >
+                  ↻ Reorder Items
+                </button>
+              )}
+            </div>
+            {onOpenSupport && (
+              <button
+                type="button"
+                onClick={() => onOpenSupport(order.id)}
+                className="rounded-xl border border-orange-200 bg-orange-50 px-3.5 py-2 text-xs font-extrabold text-swiggy-orange hover:bg-orange-100"
+              >
+                🛟 Help &amp; Support
+              </button>
+            )}
+          </div>
           {order.status === 'CANCELLED' ? (
             <div className="rounded-2xl border border-red-200 bg-red-50 p-5 text-red-800">
               <div className="text-sm font-extrabold">Order cancelled</div>
               <p className="mt-1 text-sm">Reason: <strong>{order.cancel_reason}</strong></p>
-              <p className="mt-2 text-xs text-red-700">{order.payment_status === 'PAID' ? `Your UPI payment of ₹${order.total} will be refunded.` : 'The delivery route has stopped. You have not been charged.'}</p>
+              <p className="mt-2 text-xs text-red-700">
+                {order.refund_status === 'CREDITED_TO_WALLET'
+                  ? `✓ ₹${order.refund_amount} refunded automatically to your Campus Wallet.`
+                  : order.payment_status === 'PAID'
+                    ? `Your UPI payment of ₹${order.total} is being refunded.`
+                    : 'The delivery route has stopped. You have not been charged.'}
+              </p>
             </div>
           ) : null}
           {order.status === 'DELIVERED' && <div className="rounded-2xl bg-emerald-50 p-4 text-sm font-extrabold text-swiggy-green">🎉 Delivered to {order.destination}. Enjoy your meal!</div>}
@@ -175,7 +309,10 @@ export default function OrderTrackerModal({ token, order, orders, campus, live, 
               </div>
               <div className="mt-3 flex flex-wrap items-center gap-2">
                 <button disabled={busy} onClick={pay} className="rounded-xl bg-swiggy-orange px-5 py-3 text-sm font-extrabold text-white transition hover:bg-[#e64800] disabled:opacity-60">
-                  {busy ? 'Opening UPI checkout…' : `Pay ₹${order.total} via UPI`}
+                  {busy ? 'Opening checkout…' : `Pay ₹${order.total} via UPI / Card`}
+                </button>
+                <button disabled={busy} onClick={() => void selectCod()} className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs font-extrabold text-swiggy-green hover:bg-emerald-100 disabled:opacity-60">
+                  Cash on Delivery (₹{order.total})
                 </button>
                 <button disabled={busy} onClick={() => void cancelUnpaidOrder()} className="rounded-xl border border-red-200 bg-white px-4 py-3 text-xs font-extrabold text-red-700 hover:bg-red-50 disabled:opacity-60">
                   Cancel Order
@@ -251,15 +388,148 @@ export default function OrderTrackerModal({ token, order, orders, campus, live, 
             </div>
           )}
           {error && <div role="alert" className="text-xs font-semibold text-red-600">{error}</div>}
-          {order.otp && order.payment_status === 'PAID' && (
+          {order.otp && (order.payment_status === 'PAID' || order.payment_mode === 'cod') && (
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-dashed border-orange-300 bg-orange-50/70 p-4">
               <div>
-                <div className="text-[10px] font-extrabold uppercase tracking-wider text-swiggy-slate">Your delivery OTP</div>
+                <div className="text-[10px] font-extrabold uppercase tracking-wider text-swiggy-slate">
+                  {order.payment_mode === 'cod' && order.payment_status !== 'PAID' ? `Your delivery OTP (Pay ₹${order.total} Cash/UPI on handover)` : 'Your delivery OTP'}
+                </div>
                 <div className="mt-1 text-xs text-swiggy-charcoal">Share this code with {order.rider_name ?? 'your delivery partner'} when your order arrives.</div>
               </div>
               <div className="rounded-lg bg-white px-4 py-2 font-mono text-2xl font-extrabold tracking-[.25em] text-swiggy-orange shadow-sm">{order.otp}</div>
             </div>
           )}
+
+          {/* Post-Delivery Star Rating & Review Loop */}
+          {order.status === 'DELIVERED' && (
+            <div className="rounded-2xl border border-emerald-200 bg-emerald-50/50 p-4 text-xs">
+              {existingReview ? (
+                <div>
+                  <div className="font-extrabold text-swiggy-green">
+                    ✓ Rated {existingReview.food_rating}★ Food · {existingReview.rider_rating}★ Delivery
+                  </div>
+                  {existingReview.comment && <p className="mt-1 text-swiggy-charcoal">&ldquo;{existingReview.comment}&rdquo;</p>}
+                  {reviewNotice && <p className="mt-1 text-[11px] font-bold text-emerald-700">{reviewNotice}</p>}
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <div className="font-extrabold text-swiggy-ink">Rate your experience</div>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div>
+                      <span className="text-[11px] font-bold text-swiggy-slate">Food ({order.canteen})</span>
+                      <div className="mt-1 flex gap-1">
+                        {[1, 2, 3, 4, 5].map((n) => (
+                          <button key={n} type="button" onClick={() => setFoodRating(n)} className={`rounded-lg px-2.5 py-1 text-xs font-extrabold ${n <= foodRating ? 'bg-swiggy-orange text-white' : 'bg-white text-slate-400 border border-slate-200'}`}>
+                            {n}★
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div>
+                      <span className="text-[11px] font-bold text-swiggy-slate">Rider ({order.rider_name ?? 'Campus Rider'})</span>
+                      <div className="mt-1 flex gap-1">
+                        {[1, 2, 3, 4, 5].map((n) => (
+                          <button key={n} type="button" onClick={() => setRiderRating(n)} className={`rounded-lg px-2.5 py-1 text-xs font-extrabold ${n <= riderRating ? 'bg-swiggy-green text-white' : 'bg-white text-slate-400 border border-slate-200'}`}>
+                            {n}★
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {['Hot & Fresh', 'Fast Delivery', 'Value for Money', 'Well Packed'].map((tag) => {
+                      const active = reviewTags.includes(tag);
+                      return (
+                        <button
+                          key={tag}
+                          type="button"
+                          onClick={() => setReviewTags((prev) => active ? prev.filter((t) => t !== tag) : [...prev, tag])}
+                          className={`rounded-full border px-2.5 py-1 text-[10px] font-bold ${active ? 'border-swiggy-green bg-emerald-100 text-swiggy-green' : 'border-slate-200 bg-white text-swiggy-charcoal'}`}
+                        >
+                          {tag}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="flex gap-2">
+                    <input
+                      value={reviewComment}
+                      onChange={(e) => setReviewComment(e.target.value)}
+                      placeholder="Optional note for canteen & rider…"
+                      className="flex-1 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs outline-none focus:border-swiggy-orange"
+                    />
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void submitReview()}
+                      className="rounded-xl bg-swiggy-green px-4 py-2 text-xs font-extrabold text-white hover:bg-emerald-700"
+                    >
+                      Submit Rating
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Customer <-> Rider Masked Chat & Call */}
+          {order.rider_id && order.status !== 'CANCELLED' && (
+            <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="font-extrabold text-swiggy-ink">Chat / Call {order.rider_name ?? order.rider_id}</div>
+                  <div className="text-[11px] text-swiggy-slate">Masked campus intercom relay for safe coordination</div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setCallRevealed((v) => !v)}
+                  className="rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-[11px] font-extrabold text-swiggy-ink hover:border-swiggy-orange"
+                >
+                  {callRevealed ? `📞 Relay: +91-80-MASK-${order.rider_id.slice(-2)}74` : '📞 Masked Call'}
+                </button>
+              </div>
+              {messages.length > 0 && (
+                <div className="mt-3 max-h-32 space-y-1.5 overflow-y-auto rounded-xl bg-white p-2.5 border border-slate-100">
+                  {messages.map((m) => (
+                    <div key={m.id} className={`flex ${m.sender_role === 'STUDENT' ? 'justify-end' : 'justify-start'}`}>
+                      <span className={`rounded-xl px-2.5 py-1.5 text-[11px] ${m.sender_role === 'STUDENT' ? 'bg-orange-100 text-swiggy-ink font-semibold' : 'bg-emerald-50 text-emerald-950 font-semibold'}`}>
+                        <strong>{m.sender_name}:</strong> {m.body}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <div className="mt-2.5 flex flex-wrap gap-1.5">
+                {['Leave at hostel gate', 'Call on arrival', 'Coming down in 1 min'].map((quick) => (
+                  <button
+                    key={quick}
+                    type="button"
+                    onClick={() => void postChat(quick)}
+                    className="rounded-full border border-slate-200 bg-white px-2.5 py-1 text-[10px] font-bold text-swiggy-charcoal hover:border-swiggy-orange"
+                  >
+                    {quick}
+                  </button>
+                ))}
+              </div>
+              <div className="mt-2 flex gap-2">
+                <input
+                  value={chatInput}
+                  onChange={(e) => setChatInput(e.target.value)}
+                  onKeyDown={(e) => e.key === 'Enter' && void postChat(chatInput)}
+                  placeholder="Message your rider…"
+                  className="flex-1 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs outline-none focus:border-swiggy-orange"
+                />
+                <button
+                  type="button"
+                  onClick={() => void postChat(chatInput)}
+                  className="rounded-xl bg-swiggy-ink px-4 py-2 text-xs font-extrabold text-white"
+                >
+                  Send
+                </button>
+              </div>
+            </div>
+          )}
+
           {order.status !== 'CANCELLED' && <LazyCampus3DMap token={token} campus={campus} live={live} orders={orders} focusOrderId={order.id} />}
         </div>
       </section>

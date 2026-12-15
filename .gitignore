@@ -9,3 +9,5 @@ frontend/dist/
 backend/cache/
 backend/__pycache__/
 backend/.venv/
+.vercel
+.env*

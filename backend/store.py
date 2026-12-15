@@ -1,20 +1,47 @@
 from __future__ import annotations
 
+import json
 import logging
+from datetime import datetime, timezone
 from typing import Any
+from uuid import uuid4
 
 from fastapi import HTTPException
 
 from auth import Account
 from db import DEFAULT_MENU, DEFAULT_RIDERS, db_status, get_conn, is_db_enabled
 from models import OrderStatus, Role
+from parity import DEFAULT_COUPONS, DEFAULT_WALLET_BALANCE, enrich_menu_item
 
 log = logging.getLogger("campusbite.store")
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _serialize_order_item(row: dict[str, Any]) -> dict[str, Any]:
+    raw_addons = row.get("addons_json") if "addons_json" in row else row.get("addons")
+    if isinstance(raw_addons, str):
+        try:
+            raw_addons = json.loads(raw_addons)
+        except Exception:
+            raw_addons = []
+    return {
+        "item_id": row["item_id"],
+        "name": row["name"],
+        "quantity": row["quantity"],
+        "unit_price": row["unit_price"],
+        "vegetarian": bool(row["vegetarian"]),
+        "variant_label": row.get("variant_label"),
+        "addons": list(raw_addons or []),
+    }
 
 
 def _serialize_order_row(row: dict[str, Any], items: list[dict[str, Any]]) -> dict[str, Any]:
     created_at = row["created_at"].isoformat() if hasattr(row["created_at"], "isoformat") else str(row["created_at"])
     updated_at = row["updated_at"].isoformat() if hasattr(row["updated_at"], "isoformat") else str(row["updated_at"])
+    total_val = int(row["total"])
     return {
         "id": row["id"],
         "student": row["student"],
@@ -22,11 +49,23 @@ def _serialize_order_row(row: dict[str, Any], items: list[dict[str, Any]]) -> di
         "destination": row["destination"],
         "items": items,
         "subtotal": int(row.get("subtotal") or sum(i["quantity"] * i["unit_price"] for i in items)),
-        "discount_amount": int(row.get("discount_amount") or 0),
-        "coupon_code": row.get("coupon_code"),
         "is_preorder": bool(row.get("is_preorder")),
         "preorder_slot": row.get("preorder_slot"),
-        "total": row["total"],
+        "total": total_val,
+        "grand_total": int(row.get("grand_total") or total_val),
+        "packaging_fee": int(row.get("packaging_fee") or 0),
+        "gst_amount": int(row.get("gst_amount") or 0),
+        "delivery_fee": int(row.get("delivery_fee") if row.get("delivery_fee") is not None else 25),
+        "discount_amount": int(row.get("discount_amount") or 0),
+        "rider_tip": int(row.get("rider_tip") or 0),
+        "wallet_used": int(row.get("wallet_used") or 0),
+        "coupon_code": row.get("coupon_code"),
+        "cooking_instructions": row.get("cooking_instructions"),
+        "delivery_instructions": row.get("delivery_instructions"),
+        "no_contact_delivery": bool(row.get("no_contact_delivery")),
+        "payment_channel": row.get("payment_channel") or "upi",
+        "refund_status": row.get("refund_status") or "NONE",
+        "refund_amount": int(row.get("refund_amount") or 0),
         "status": row["status"],
         "cancel_reason": row.get("cancel_reason"),
         "payment_status": row["payment_status"],
@@ -71,50 +110,67 @@ def _serialize_order_row(row: dict[str, Any], items: list[dict[str, Any]]) -> di
 
 def db_load_menu() -> list[dict[str, Any]]:
     if not is_db_enabled():
-        return [dict(item) for item in DEFAULT_MENU]
+        return [enrich_menu_item(dict(item)) for item in DEFAULT_MENU]
     prep_by_id = {item["id"]: item["prep_minutes"] for item in DEFAULT_MENU}
     with get_conn() as conn:
         rows = conn.execute(
             """
             SELECT id, name, canteen, price, category, vegetarian, rating::float AS rating, available,
-                   COALESCE(prep_minutes, 5) AS prep_minutes
+                   COALESCE(prep_minutes, 5) AS prep_minutes,
+                   COALESCE(description, '') AS description,
+                   COALESCE(allergens, '{}') AS allergens,
+                   COALESCE(variants_json, '[]'::jsonb) AS variants,
+                   COALESCE(addons_json, '[]'::jsonb) AS addons,
+                   COALESCE(rating_count, 24) AS rating_count
             FROM menu_items
             WHERE COALESCE(archived, FALSE) = FALSE
             ORDER BY id
             """
         ).fetchall()
     return [
-        {**dict(row), "prep_minutes": int(row.get("prep_minutes") or prep_by_id.get(row["id"], 5))}
+        enrich_menu_item({**dict(row), "prep_minutes": int(row.get("prep_minutes") or prep_by_id.get(row["id"], 5))})
         for row in rows
     ]
 
 
 def db_insert_menu_item(item: dict[str, Any]) -> dict[str, Any]:
     if not is_db_enabled():
-        return item
+        return enrich_menu_item(item)
+    from psycopg.types.json import Jsonb
+
+    enriched = enrich_menu_item(item)
     with get_conn() as conn:
         next_row = conn.execute("SELECT COALESCE(MAX(id), 0) + 1 AS next_id FROM menu_items").fetchone()
         next_id = int(next_row["next_id"])
         row = conn.execute(
             """
-            INSERT INTO menu_items (id, name, canteen, price, category, vegetarian, rating, available, prep_minutes, archived)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, FALSE)
-            RETURNING id, name, canteen, price, category, vegetarian, rating::float AS rating, available, prep_minutes
+            INSERT INTO menu_items (
+                id, name, canteen, price, category, vegetarian, rating, available, prep_minutes,
+                description, allergens, variants_json, addons_json, rating_count, archived
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, FALSE)
+            RETURNING id, name, canteen, price, category, vegetarian, rating::float AS rating, available,
+                      prep_minutes, description, allergens, variants_json AS variants, addons_json AS addons, rating_count
             """,
             (
                 next_id,
-                item["name"],
-                item["canteen"],
-                item["price"],
-                item["category"],
-                item["vegetarian"],
-                item.get("rating", 4.5),
-                item.get("available", True),
-                item.get("prep_minutes", 5),
+                enriched["name"],
+                enriched["canteen"],
+                enriched["price"],
+                enriched["category"],
+                enriched["vegetarian"],
+                enriched.get("rating", 4.5),
+                enriched.get("available", True),
+                enriched.get("prep_minutes", 5),
+                enriched.get("description", ""),
+                list(enriched.get("allergens") or []),
+                Jsonb(list(enriched.get("variants") or [])),
+                Jsonb(list(enriched.get("addons") or [])),
+                int(enriched.get("rating_count") or 24),
             ),
         ).fetchone()
         conn.commit()
-    return dict(row)
+    return enrich_menu_item(dict(row))
 
 
 def db_update_menu_item(item: dict[str, Any]) -> None:
@@ -124,7 +180,8 @@ def db_update_menu_item(item: dict[str, Any]) -> None:
         conn.execute(
             """
             UPDATE menu_items
-            SET name = %s, price = %s, category = %s, vegetarian = %s, available = %s, prep_minutes = %s
+            SET name = %s, price = %s, category = %s, vegetarian = %s, available = %s, prep_minutes = %s,
+                description = %s, allergens = %s
             WHERE id = %s
             """,
             (
@@ -134,6 +191,8 @@ def db_update_menu_item(item: dict[str, Any]) -> None:
                 item["vegetarian"],
                 item["available"],
                 item.get("prep_minutes", 5),
+                item.get("description", ""),
+                list(item.get("allergens") or []),
                 item["id"],
             ),
         )
@@ -174,20 +233,12 @@ def db_load_active_orders() -> dict[str, dict[str, Any]]:
             return {}
         order_ids = [row["id"] for row in order_rows]
         item_rows = conn.execute(
-            "SELECT order_id, item_id, name, quantity, unit_price, vegetarian FROM order_items WHERE order_id = ANY(%s)",
+            "SELECT order_id, item_id, name, quantity, unit_price, vegetarian, variant_label, addons_json FROM order_items WHERE order_id = ANY(%s)",
             (order_ids,),
         ).fetchall()
     items_by_order: dict[str, list[dict[str, Any]]] = {}
     for item in item_rows:
-        items_by_order.setdefault(item["order_id"], []).append(
-            {
-                "item_id": item["item_id"],
-                "name": item["name"],
-                "quantity": item["quantity"],
-                "unit_price": item["unit_price"],
-                "vegetarian": bool(item["vegetarian"]),
-            }
-        )
+        items_by_order.setdefault(item["order_id"], []).append(_serialize_order_item(item))
     return {row["id"]: _serialize_order_row(row, items_by_order.get(row["id"], [])) for row in order_rows}
 
 
@@ -195,43 +246,62 @@ def db_insert_order(order: dict[str, Any]) -> None:
     if not is_db_enabled():
         return
     from psycopg import errors
+    from psycopg.types.json import Jsonb
 
     with get_conn() as conn:
         try:
             conn.execute(
                 """
                 INSERT INTO orders (
-                    id, student, canteen, destination, total, subtotal, discount_amount, coupon_code,
+                    id, student, canteen, destination, total, subtotal,
                     is_preorder, preorder_slot, status, cancel_reason,
                     payment_status, paid_to, payment_gateway, payment_method, payment_app,
                     payment_id, payment_utr, payment_note, gateway_order_id, upi_id, payment_mode,
                     otp, rider_id, rider_name, rider_status, rider_accepted, rider_requested_at,
                     prep_minutes, prep_duration_sec, prep_started_at, road_distance_m, canteen_confirmed,
-                    ready_for_pickup, batch_id, batch_size, batched_with, delivery_slot
+                    ready_for_pickup, batch_id, batch_size, batched_with, delivery_slot,
+                    cooking_instructions, delivery_instructions, no_contact_delivery, coupon_code,
+                    discount_amount, packaging_fee, gst_amount, delivery_fee, rider_tip, wallet_used,
+                    grand_total, payment_channel, refund_status, refund_amount
                 ) VALUES (
-                    %(id)s, %(student)s, %(canteen)s, %(destination)s, %(total)s, %(subtotal)s, %(discount_amount)s, %(coupon_code)s,
+                    %(id)s, %(student)s, %(canteen)s, %(destination)s, %(total)s, %(subtotal)s,
                     %(is_preorder)s, %(preorder_slot)s, %(status)s, %(cancel_reason)s,
                     %(payment_status)s, %(paid_to)s, %(payment_gateway)s, %(payment_method)s, %(payment_app)s,
                     %(payment_id)s, %(payment_utr)s, %(payment_note)s, %(gateway_order_id)s, %(upi_id)s, %(payment_mode)s,
                     %(otp)s, %(rider_id)s, %(rider_name)s, %(rider_status)s, %(rider_accepted)s, %(rider_requested_at)s,
                     %(prep_minutes)s, %(prep_duration_sec)s, %(prep_started_at)s, %(road_distance_m)s, %(canteen_confirmed)s,
-                    %(ready_for_pickup)s, %(batch_id)s, %(batch_size)s, %(batched_with)s, %(delivery_slot)s
+                    %(ready_for_pickup)s, %(batch_id)s, %(batch_size)s, %(batched_with)s, %(delivery_slot)s,
+                    %(cooking_instructions)s, %(delivery_instructions)s, %(no_contact_delivery)s, %(coupon_code)s,
+                    %(discount_amount)s, %(packaging_fee)s, %(gst_amount)s, %(delivery_fee)s, %(rider_tip)s, %(wallet_used)s,
+                    %(grand_total)s, %(payment_channel)s, %(refund_status)s, %(refund_amount)s
                 )
                 """,
                 order,
             )
-            for item in order["items"]:
+            for idx, item in enumerate(order["items"]):
+                addons = list(item.get("addons") or [])
+                cfg_key = f"{item.get('variant_label') or ''}|{','.join(a.get('name', '') for a in addons)}|{idx}"
                 conn.execute(
                     """
-                    INSERT INTO order_items (order_id, item_id, name, quantity, unit_price, vegetarian)
-                    VALUES (%s, %s, %s, %s, %s, %s)
+                    INSERT INTO order_items (order_id, item_id, name, quantity, unit_price, vegetarian, variant_label, addons_json, item_config_key)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                     """,
-                    (order["id"], item["item_id"], item["name"], item["quantity"], item["unit_price"], item["vegetarian"]),
+                    (
+                        order["id"],
+                        item["item_id"],
+                        item["name"],
+                        item["quantity"],
+                        item["unit_price"],
+                        item["vegetarian"],
+                        item.get("variant_label"),
+                        Jsonb(addons),
+                        cfg_key,
+                    ),
                 )
             conn.commit()
         except errors.UniqueViolation as exc:
             conn.rollback()
-            raise HTTPException(409, "You already have an active order. Only one active order is allowed at a time.") from exc
+            raise HTTPException(409, "Order creation conflict with an existing constraint.") from exc
 
 
 def db_update_order(order: dict[str, Any], *, event: dict[str, Any] | None = None) -> None:
@@ -273,6 +343,9 @@ def db_update_order(order: dict[str, Any], *, event: dict[str, Any] | None = Non
                     batched_with = %(batched_with)s,
                     delivery_slot = %(delivery_slot)s,
                     road_distance_m = %(road_distance_m)s,
+                    payment_channel = %(payment_channel)s,
+                    refund_status = %(refund_status)s,
+                    refund_amount = %(refund_amount)s,
                     updated_at = now()
                 WHERE id = %(id)s
                 """,
@@ -336,21 +409,13 @@ def db_fetch_visible_orders(account: Account) -> list[dict[str, Any]]:
             return []
         order_ids = [row["id"] for row in order_rows]
         item_rows = conn.execute(
-            "SELECT order_id, item_id, name, quantity, unit_price, vegetarian FROM order_items WHERE order_id = ANY(%s)",
+            "SELECT order_id, item_id, name, quantity, unit_price, vegetarian, variant_label, addons_json FROM order_items WHERE order_id = ANY(%s)",
             (order_ids,),
         ).fetchall()
 
     items_by_order: dict[str, list[dict[str, Any]]] = {}
     for item in item_rows:
-        items_by_order.setdefault(item["order_id"], []).append(
-            {
-                "item_id": item["item_id"],
-                "name": item["name"],
-                "quantity": item["quantity"],
-                "unit_price": item["unit_price"],
-                "vegetarian": bool(item["vegetarian"]),
-            }
-        )
+        items_by_order.setdefault(item["order_id"], []).append(_serialize_order_item(item))
     return [_serialize_order_row(row, items_by_order.get(row["id"], [])) for row in order_rows]
 
 
@@ -362,22 +427,10 @@ def db_fetch_order(order_id: str) -> dict[str, Any] | None:
         if not row:
             return None
         items = conn.execute(
-            "SELECT item_id, name, quantity, unit_price, vegetarian FROM order_items WHERE order_id = %s",
+            "SELECT item_id, name, quantity, unit_price, vegetarian, variant_label, addons_json FROM order_items WHERE order_id = %s",
             (order_id,),
         ).fetchall()
-    return _serialize_order_row(
-        row,
-        [
-            {
-                "item_id": i["item_id"],
-                "name": i["name"],
-                "quantity": i["quantity"],
-                "unit_price": i["unit_price"],
-                "vegetarian": bool(i["vegetarian"]),
-            }
-            for i in items
-        ],
-    )
+    return _serialize_order_row(row, [_serialize_order_item(i) for i in items])
 
 
 def db_count_student_prior_orders(student: str) -> int:
@@ -470,3 +523,371 @@ def db_fetch_demand_history(student_credential: str) -> tuple[list[dict[str, Any
             (student_credential,),
         ).fetchall()
     return [dict(r) for r in history_rows], {int(r["item_id"]) for r in pref_rows}
+
+
+_MEM_PROFILES: dict[str, dict[str, Any]] = {}
+_MEM_WALLET_LEDGER: list[dict[str, Any]] = []
+_MEM_ADDRESSES: dict[str, dict[str, Any]] = {}
+_MEM_REVIEWS: dict[str, dict[str, Any]] = {}
+_MEM_MESSAGES: dict[str, list[dict[str, Any]]] = {}
+_MEM_TICKETS: dict[str, dict[str, Any]] = {}
+
+
+def reset_parity_memory() -> None:
+    _MEM_PROFILES.clear()
+    _MEM_WALLET_LEDGER.clear()
+    _MEM_ADDRESSES.clear()
+    _MEM_REVIEWS.clear()
+    _MEM_MESSAGES.clear()
+    _MEM_TICKETS.clear()
+
+
+def _mem_profile(credential: str) -> dict[str, Any]:
+    return _MEM_PROFILES.setdefault(
+        credential,
+        {"wallet_balance": DEFAULT_WALLET_BALANCE, "campus_one_member": False},
+    )
+
+
+def store_get_profile(credential: str) -> dict[str, Any]:
+    if not is_db_enabled():
+        prof = _mem_profile(credential)
+        ledger = [row for row in _MEM_WALLET_LEDGER if row["student"] == credential][-20:]
+        return {
+            "wallet_balance": int(prof["wallet_balance"]),
+            "campus_one_member": bool(prof["campus_one_member"]),
+            "wallet_ledger": list(reversed(ledger)),
+        }
+    with get_conn() as conn:
+        user_row = conn.execute(
+            "SELECT COALESCE(wallet_balance, 150) AS wallet_balance, COALESCE(campus_one_member, FALSE) AS campus_one_member FROM users WHERE credential = %s LIMIT 1",
+            (credential,),
+        ).fetchone()
+        ledger_rows = conn.execute(
+            "SELECT id, order_id, delta, reason, created_at FROM wallet_ledger WHERE student = %s ORDER BY created_at DESC LIMIT 20",
+            (credential,),
+        ).fetchall()
+    return {
+        "wallet_balance": int(user_row["wallet_balance"]) if user_row else DEFAULT_WALLET_BALANCE,
+        "campus_one_member": bool(user_row["campus_one_member"]) if user_row else False,
+        "wallet_ledger": [
+            {
+                "id": row["id"],
+                "order_id": row["order_id"],
+                "delta": int(row["delta"]),
+                "reason": row["reason"],
+                "created_at": row["created_at"].isoformat() if hasattr(row["created_at"], "isoformat") else str(row["created_at"]),
+            }
+            for row in ledger_rows
+        ],
+    }
+
+
+def store_set_campus_one(credential: str, active: bool) -> dict[str, Any]:
+    if not is_db_enabled():
+        prof = _mem_profile(credential)
+        prof["campus_one_member"] = bool(active)
+        return store_get_profile(credential)
+    with get_conn() as conn:
+        conn.execute("UPDATE users SET campus_one_member = %s WHERE credential = %s", (bool(active), credential))
+        conn.commit()
+    return store_get_profile(credential)
+
+
+def store_adjust_wallet(credential: str, delta: int, reason: str, order_id: str | None = None) -> int:
+    if delta == 0:
+        return store_get_profile(credential)["wallet_balance"]
+    if not is_db_enabled():
+        prof = _mem_profile(credential)
+        next_bal = int(prof["wallet_balance"]) + int(delta)
+        if next_bal < 0:
+            raise HTTPException(409, "Insufficient Campus Wallet balance")
+        prof["wallet_balance"] = next_bal
+        _MEM_WALLET_LEDGER.append(
+            {"id": len(_MEM_WALLET_LEDGER) + 1, "student": credential, "order_id": order_id, "delta": int(delta), "reason": reason, "created_at": _now_iso()}
+        )
+        return next_bal
+    with get_conn() as conn:
+        if delta < 0:
+            row = conn.execute(
+                """
+                UPDATE users SET wallet_balance = COALESCE(wallet_balance, 150) + %s
+                WHERE credential = %s AND COALESCE(wallet_balance, 150) + %s >= 0
+                RETURNING wallet_balance
+                """,
+                (int(delta), credential, int(delta)),
+            ).fetchone()
+            if not row:
+                conn.rollback()
+                raise HTTPException(409, "Insufficient Campus Wallet balance")
+        else:
+            row = conn.execute(
+                "UPDATE users SET wallet_balance = COALESCE(wallet_balance, 150) + %s WHERE credential = %s RETURNING wallet_balance",
+                (int(delta), credential),
+            ).fetchone()
+            if not row:
+                conn.rollback()
+                raise HTTPException(404, "Student account not found")
+        conn.execute(
+            "INSERT INTO wallet_ledger (student, order_id, delta, reason) VALUES (%s, %s, %s, %s)",
+            (credential, order_id, int(delta), reason),
+        )
+        conn.commit()
+    return int(row["wallet_balance"])
+
+
+def store_list_coupons() -> list[dict[str, Any]]:
+    if not is_db_enabled():
+        return [dict(c) for c in DEFAULT_COUPONS if c.get("active", True)]
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM coupons WHERE active = TRUE ORDER BY min_order ASC").fetchall()
+    return [dict(r) for r in rows]
+
+
+def store_get_coupon(code: str | None) -> dict[str, Any] | None:
+    clean = (code or "").strip().upper()
+    if not clean:
+        return None
+    if not is_db_enabled():
+        return next((dict(c) for c in DEFAULT_COUPONS if c["code"] == clean), None)
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM coupons WHERE code = %s LIMIT 1", (clean,)).fetchone()
+    return dict(row) if row else None
+
+
+def store_list_addresses(credential: str) -> list[dict[str, Any]]:
+    if not is_db_enabled():
+        items = [dict(a) for a in _MEM_ADDRESSES.values() if a["student"] == credential]
+        return sorted(items, key=lambda x: x["created_at"], reverse=True)
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, student, label, landmark, note, lat, lon, created_at FROM saved_addresses WHERE student = %s ORDER BY created_at DESC",
+            (credential,),
+        ).fetchall()
+    return [
+        {**dict(r), "created_at": r["created_at"].isoformat() if hasattr(r["created_at"], "isoformat") else str(r["created_at"])}
+        for r in rows
+    ]
+
+
+def store_save_address(credential: str, *, label: str, landmark: str, note: str, lat: float | None, lon: float | None) -> dict[str, Any]:
+    addr_id = f"ADDR-{str(uuid4())[:6].upper()}"
+    entry = {"id": addr_id, "student": credential, "label": label.strip(), "landmark": landmark, "note": note.strip(), "lat": lat, "lon": lon, "created_at": _now_iso()}
+    if not is_db_enabled():
+        _MEM_ADDRESSES[addr_id] = entry
+        return entry
+    with get_conn() as conn:
+        row = conn.execute(
+            """
+            INSERT INTO saved_addresses (id, student, label, landmark, note, lat, lon)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            RETURNING id, student, label, landmark, note, lat, lon, created_at
+            """,
+            (addr_id, credential, entry["label"], landmark, entry["note"], lat, lon),
+        ).fetchone()
+        conn.commit()
+    return {**dict(row), "created_at": row["created_at"].isoformat()}
+
+
+def store_delete_address(credential: str, addr_id: str) -> bool:
+    if not is_db_enabled():
+        existing = _MEM_ADDRESSES.get(addr_id)
+        if not existing or existing["student"] != credential:
+            return False
+        _MEM_ADDRESSES.pop(addr_id, None)
+        return True
+    with get_conn() as conn:
+        res = conn.execute("DELETE FROM saved_addresses WHERE id = %s AND student = %s", (addr_id, credential))
+        conn.commit()
+        return (res.rowcount or 0) > 0
+
+
+def store_save_review(order: dict[str, Any], *, food_rating: int, rider_rating: int, tags: list[str], comment: str, menu_list: list[dict[str, Any]]) -> dict[str, Any]:
+    order_id = order["id"]
+    clean_tags = [t.strip()[:40] for t in tags if t.strip()][:8]
+    entry = {
+        "order_id": order_id,
+        "student": order["student"],
+        "canteen": order["canteen"],
+        "rider_id": order.get("rider_id"),
+        "food_rating": int(food_rating),
+        "rider_rating": int(rider_rating),
+        "tags": clean_tags,
+        "comment": comment.strip(),
+        "created_at": _now_iso(),
+    }
+    ordered_ids = {int(i["item_id"]) for i in order.get("items", [])}
+    if not is_db_enabled():
+        if order_id in _MEM_REVIEWS:
+            raise HTTPException(409, "You have already rated this order")
+        _MEM_REVIEWS[order_id] = entry
+        for item in menu_list:
+            if int(item["id"]) in ordered_ids:
+                cnt = int(item.get("rating_count") or 24)
+                avg = float(item.get("rating") or 4.5)
+                new_cnt = cnt + 1
+                item["rating"] = round((avg * cnt + food_rating) / new_cnt, 1)
+                item["rating_count"] = new_cnt
+        return entry
+
+    from psycopg import errors
+
+    with get_conn() as conn:
+        try:
+            row = conn.execute(
+                """
+                INSERT INTO order_reviews (order_id, student, canteen, rider_id, food_rating, rider_rating, tags, comment)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                RETURNING order_id, student, canteen, rider_id, food_rating, rider_rating, tags, comment, created_at
+                """,
+                (order_id, order["student"], order["canteen"], order.get("rider_id"), int(food_rating), int(rider_rating), clean_tags, entry["comment"]),
+            ).fetchone()
+            for item_id in ordered_ids:
+                conn.execute(
+                    """
+                    UPDATE menu_items
+                    SET rating = ROUND(((rating::numeric * COALESCE(rating_count, 24) + %s) / (COALESCE(rating_count, 24) + 1))::numeric, 1),
+                        rating_count = COALESCE(rating_count, 24) + 1
+                    WHERE id = %s
+                    """,
+                    (int(food_rating), item_id),
+                )
+            conn.commit()
+        except errors.UniqueViolation as exc:
+            conn.rollback()
+            raise HTTPException(409, "You have already rated this order") from exc
+    return {**dict(row), "created_at": row["created_at"].isoformat()}
+
+
+def store_list_reviews(*, canteen: str | None = None, rider_id: str | None = None, student: str | None = None) -> list[dict[str, Any]]:
+    if not is_db_enabled():
+        out = list(_MEM_REVIEWS.values())
+        if canteen:
+            out = [r for r in out if r["canteen"] == canteen]
+        if rider_id:
+            out = [r for r in out if r.get("rider_id") == rider_id]
+        if student:
+            out = [r for r in out if r["student"] == student]
+        return sorted(out, key=lambda x: x["created_at"], reverse=True)
+    clauses = ["TRUE"]
+    params: list[Any] = []
+    if canteen:
+        clauses.append("canteen = %s")
+        params.append(canteen)
+    if rider_id:
+        clauses.append("rider_id = %s")
+        params.append(rider_id)
+    if student:
+        clauses.append("student = %s")
+        params.append(student)
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"SELECT order_id, student, canteen, rider_id, food_rating, rider_rating, tags, comment, created_at FROM order_reviews WHERE {' AND '.join(clauses)} ORDER BY created_at DESC LIMIT 100",
+            tuple(params),
+        ).fetchall()
+    return [{**dict(r), "created_at": r["created_at"].isoformat()} for r in rows]
+
+
+def store_list_order_messages(order_id: str) -> list[dict[str, Any]]:
+    if not is_db_enabled():
+        return list(_MEM_MESSAGES.get(order_id, []))
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, order_id, sender_role, sender_name, body, created_at FROM order_messages WHERE order_id = %s ORDER BY created_at ASC",
+            (order_id,),
+        ).fetchall()
+    return [{**dict(r), "created_at": r["created_at"].isoformat()} for r in rows]
+
+
+def store_add_order_message(order_id: str, *, sender_role: str, sender_name: str, body: str) -> dict[str, Any]:
+    clean = body.strip()
+    if not is_db_enabled():
+        msgs = _MEM_MESSAGES.setdefault(order_id, [])
+        msg = {"id": len(msgs) + 1, "order_id": order_id, "sender_role": sender_role, "sender_name": sender_name, "body": clean, "created_at": _now_iso()}
+        msgs.append(msg)
+        return msg
+    with get_conn() as conn:
+        row = conn.execute(
+            "INSERT INTO order_messages (order_id, sender_role, sender_name, body) VALUES (%s, %s, %s, %s) RETURNING id, order_id, sender_role, sender_name, body, created_at",
+            (order_id, sender_role, sender_name, clean),
+        ).fetchone()
+        conn.commit()
+    return {**dict(row), "created_at": row["created_at"].isoformat()}
+
+
+def store_list_support_tickets(account: Account) -> list[dict[str, Any]]:
+    if not is_db_enabled():
+        all_items = list(_MEM_TICKETS.values())
+        if account.role == Role.STUDENT:
+            all_items = [t for t in all_items if t["student"] == account.credential]
+        return sorted(all_items, key=lambda x: x["created_at"], reverse=True)
+    with get_conn() as conn:
+        if account.role == Role.STUDENT:
+            rows = conn.execute("SELECT * FROM support_tickets WHERE student = %s ORDER BY created_at DESC LIMIT 50", (account.credential,)).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM support_tickets ORDER BY created_at DESC LIMIT 100").fetchall()
+    return [
+        {
+            **dict(r),
+            "created_at": r["created_at"].isoformat() if hasattr(r["created_at"], "isoformat") else str(r["created_at"]),
+            "updated_at": r["updated_at"].isoformat() if hasattr(r["updated_at"], "isoformat") else str(r["updated_at"]),
+        }
+        for r in rows
+    ]
+
+
+def store_create_support_ticket(*, student: str, order_id: str | None, category: str, message: str) -> dict[str, Any]:
+    tid = f"TKT-{str(uuid4())[:6].upper()}"
+    ts = _now_iso()
+    entry = {"id": tid, "student": student, "order_id": order_id, "category": category, "message": message.strip(), "status": "OPEN", "resolution_note": "", "refund_credited": 0, "created_at": ts, "updated_at": ts}
+    if not is_db_enabled():
+        _MEM_TICKETS[tid] = entry
+        return entry
+    with get_conn() as conn:
+        row = conn.execute(
+            """
+            INSERT INTO support_tickets (id, student, order_id, category, message)
+            VALUES (%s, %s, %s, %s, %s)
+            RETURNING *
+            """,
+            (tid, student, order_id, category, entry["message"]),
+        ).fetchone()
+        conn.commit()
+    return {**dict(row), "created_at": row["created_at"].isoformat(), "updated_at": row["updated_at"].isoformat()}
+
+
+def store_resolve_support_ticket(ticket_id: str, *, status: str, resolution_note: str, refund_amount: int) -> dict[str, Any]:
+    if not is_db_enabled():
+        tkt = _MEM_TICKETS.get(ticket_id)
+        if not tkt:
+            raise HTTPException(404, "Support ticket not found")
+        already_refunded = int(tkt.get("refund_credited") or 0)
+        credit_delta = max(0, int(refund_amount)) if already_refunded == 0 else 0
+        if credit_delta > 0:
+            store_adjust_wallet(tkt["student"], credit_delta, f"Support refund ({ticket_id})", order_id=tkt.get("order_id"))
+        tkt.update(
+            status=status,
+            resolution_note=resolution_note.strip(),
+            refund_credited=already_refunded + credit_delta,
+            updated_at=_now_iso(),
+        )
+        return dict(tkt)
+    with get_conn() as conn:
+        tkt = conn.execute("SELECT * FROM support_tickets WHERE id = %s LIMIT 1", (ticket_id,)).fetchone()
+        if not tkt:
+            raise HTTPException(404, "Support ticket not found")
+        already_refunded = int(tkt.get("refund_credited") or 0)
+        credit_delta = max(0, int(refund_amount)) if already_refunded == 0 else 0
+        row = conn.execute(
+            """
+            UPDATE support_tickets
+            SET status = %s, resolution_note = %s, refund_credited = %s, updated_at = now()
+            WHERE id = %s
+            RETURNING *
+            """,
+            (status, resolution_note.strip(), already_refunded + credit_delta, ticket_id),
+        ).fetchone()
+        conn.commit()
+    if credit_delta > 0:
+        store_adjust_wallet(tkt["student"], credit_delta, f"Support refund ({ticket_id})", order_id=tkt.get("order_id"))
+    return {**dict(row), "created_at": row["created_at"].isoformat(), "updated_at": row["updated_at"].isoformat()}

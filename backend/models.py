@@ -76,9 +76,16 @@ class LoginResponse(BaseModel):
     rider_id: str | None = None
 
 
+class AddonSelectionInput(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    price: int = Field(default=0, ge=0, le=500)
+
+
 class OrderItemInput(BaseModel):
     item_id: int
     quantity: int = Field(ge=1, le=20)
+    variant_label: str | None = Field(default=None, max_length=80)
+    addons: list[AddonSelectionInput] = Field(default_factory=list, max_length=10)
 
 
 class CreateOrderRequest(BaseModel):
@@ -86,9 +93,15 @@ class CreateOrderRequest(BaseModel):
     items: list[OrderItemInput] = Field(min_length=1, max_length=20)
     destination: str
     delivery_slot: str | None = Field(default=None, max_length=64)
-    coupon_code: str | None = Field(default=None, max_length=32)
     is_preorder: bool = False
     preorder_slot: str | None = Field(default=None, max_length=64)
+    cooking_instructions: str | None = Field(default=None, max_length=200)
+    delivery_instructions: str | None = Field(default=None, max_length=200)
+    no_contact_delivery: bool = False
+    coupon_code: str | None = Field(default=None, max_length=40)
+    rider_tip: int = Field(default=0, ge=0, le=200)
+    use_wallet: bool = False
+    payment_channel: Literal["upi", "cod", "wallet", "card", "netbanking"] = "upi"
 
     @field_validator("canteen", "destination")
     @classmethod
@@ -96,11 +109,51 @@ class CreateOrderRequest(BaseModel):
         return value.strip()
 
 
-class SubmitReviewRequest(BaseModel):
+class CouponPreviewRequest(BaseModel):
+    canteen: str
+    items: list[OrderItemInput] = Field(default_factory=list, max_length=20)
+    coupon_code: str | None = Field(default=None, max_length=40)
+    rider_tip: int = Field(default=0, ge=0, le=200)
+    use_wallet: bool = False
+
+
+class SavedAddressRequest(BaseModel):
+    label: str = Field(min_length=1, max_length=40)
+    landmark: str = Field(min_length=2, max_length=100)
+    note: str = Field(default="", max_length=140)
+    lat: float | None = None
+    lon: float | None = None
+
+
+class CampusOneToggleRequest(BaseModel):
+    active: bool
+
+
+class WalletTopupRequest(BaseModel):
+    amount: int = Field(ge=10, le=2000)
+
+
+class CreateReviewRequest(BaseModel):
     food_rating: int = Field(ge=1, le=5)
-    delivery_rating: int = Field(ge=1, le=5)
+    rider_rating: int = Field(ge=1, le=5)
     tags: list[str] = Field(default_factory=list, max_length=8)
-    comment: str | None = Field(default=None, max_length=300)
+    comment: str = Field(default="", max_length=400)
+
+
+class SendOrderMessageRequest(BaseModel):
+    body: str = Field(min_length=1, max_length=300)
+
+
+class CreateSupportTicketRequest(BaseModel):
+    order_id: str | None = Field(default=None, max_length=40)
+    category: Literal["MISSING_ITEM", "LATE_DELIVERY", "CANCEL_REFUND", "PAYMENT_ISSUE", "QUALITY_ISSUE", "OTHER"] = "OTHER"
+    message: str = Field(min_length=4, max_length=500)
+
+
+class ResolveSupportTicketRequest(BaseModel):
+    status: Literal["IN_REVIEW", "RESOLVED"] = "RESOLVED"
+    resolution_note: str = Field(default="", max_length=300)
+    refund_amount: int = Field(default=0, ge=0, le=2000)
 
 
 class AutoAssignRequest(BaseModel):
@@ -215,6 +268,8 @@ class OrderItem(BaseModel):
     quantity: int
     unit_price: int
     vegetarian: bool
+    variant_label: str | None = None
+    addons: list[dict] = []
 
 
 class Order(BaseModel):
@@ -224,11 +279,23 @@ class Order(BaseModel):
     destination: str
     items: list[OrderItem]
     subtotal: int = 0
-    discount_amount: int = 0
-    coupon_code: str | None = None
     is_preorder: bool = False
     preorder_slot: str | None = None
     total: int
+    grand_total: int = 0
+    packaging_fee: int = 0
+    gst_amount: int = 0
+    delivery_fee: int = 25
+    discount_amount: int = 0
+    rider_tip: int = 0
+    wallet_used: int = 0
+    coupon_code: str | None = None
+    cooking_instructions: str | None = None
+    delivery_instructions: str | None = None
+    no_contact_delivery: bool = False
+    payment_channel: str = "upi"
+    refund_status: str = "NONE"
+    refund_amount: int = 0
     status: OrderStatus
     cancel_reason: str | None = None
     payment_status: Literal["UNPAID", "PENDING_VERIFICATION", "PAID"] = "UNPAID"
@@ -241,7 +308,7 @@ class Order(BaseModel):
     payment_note: str | None = None
     gateway_order_id: str | None = None
     upi_id: str | None = None
-    payment_mode: Literal["razorpay", "direct_upi", "sandbox"] | None = None
+    payment_mode: Literal["razorpay", "direct_upi", "sandbox", "cod", "wallet"] | None = None
     otp: str | None = None
     rider_id: str | None = None
     rider_name: str | None = None
@@ -290,6 +357,8 @@ class CreateMenuItemRequest(BaseModel):
     vegetarian: bool = True
     prep_minutes: int = Field(default=5, ge=1, le=30)
     available: bool = True
+    description: str = Field(default="", max_length=260)
+    allergens: list[str] = Field(default_factory=list, max_length=8)
 
     @field_validator("canteen", "name", "category")
     @classmethod
@@ -304,6 +373,8 @@ class UpdateMenuItemRequest(BaseModel):
     vegetarian: bool | None = None
     prep_minutes: int | None = Field(default=None, ge=1, le=30)
     available: bool | None = None
+    description: str | None = Field(default=None, max_length=260)
+    allergens: list[str] | None = None
 
 
 class BulkMenuAvailabilityRequest(BaseModel):
