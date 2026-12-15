@@ -28,6 +28,9 @@ class CanteenMenuTests(unittest.IsolatedAsyncioTestCase):
         main.dispatcher.reset_for_tests()
         main.menu[:] = [dict(item) for item in DEFAULT_MENU]
 
+    def tearDown(self) -> None:
+        main.menu[:] = [dict(item) for item in DEFAULT_MENU]
+
     async def test_canteen_partner_permissions_across_mc_it_mba(self) -> None:
         it_partner = ACCOUNTS["IT"]
         mba_partner = ACCOUNTS["MBA"]
@@ -101,7 +104,7 @@ class CanteenMenuTests(unittest.IsolatedAsyncioTestCase):
             account=student,
         )
         self.assertEqual(order["prep_minutes"], 11)
-        self.assertEqual(order["total"], 145)  # 2 * 60 + 25 delivery
+        self.assertEqual(order["total"], 156)  # 2 * 60 + 5 pkg + 25 delivery + 6 GST (5%)
 
         # Clear active order and bulk pause MBA menu -> ordering unavailable item returns 422
         main.orders.clear()

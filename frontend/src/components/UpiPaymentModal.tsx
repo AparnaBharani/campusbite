@@ -7,7 +7,7 @@ interface Props {
   paymentSession: PaymentOrderSession;
   busy: boolean;
   initialApp?: string;
-  initialTab?: 'apps' | 'qr' | 'vpa';
+  initialTab?: 'apps' | 'qr' | 'vpa' | 'card' | 'netbanking';
   initialUpiId?: string;
   onConfirm: (payload: VerifyPaymentPayload) => Promise<void>;
   onSubmitUtr?: (payload: SubmitUtrPayload) => Promise<void>;
@@ -24,7 +24,9 @@ const upiApps = [
 export default function UpiPaymentModal({ order, paymentSession, busy, initialApp, initialTab, initialUpiId, onConfirm, onSubmitUtr, onClose }: Props) {
   const isDirectUpi = paymentSession.mode === 'direct_upi';
   const [selectedApp, setSelectedApp] = useState<string>(initialApp || 'Google Pay');
-  const [tab, setTab] = useState<'apps' | 'qr' | 'vpa'>(isDirectUpi ? 'qr' : (initialTab || 'apps'));
+  const [tab, setTab] = useState<'apps' | 'qr' | 'vpa' | 'card' | 'netbanking'>(isDirectUpi ? 'qr' : (initialTab || 'apps'));
+  const [cardLast4, setCardLast4] = useState('4242');
+  const [selectedBank, setSelectedBank] = useState('SBI NetBanking');
   const [upiId, setUpiId] = useState(initialUpiId || '');
   const [utr, setUtr] = useState('');
   const [qrDataUrl, setQrDataUrl] = useState('');
@@ -83,7 +85,15 @@ export default function UpiPaymentModal({ order, paymentSession, busy, initialAp
       return;
     }
 
-    const appLabel = tab === 'qr' ? 'UPI QR' : tab === 'vpa' ? 'UPI ID' : selectedApp;
+    const appLabel = tab === 'qr'
+      ? 'UPI QR'
+      : tab === 'vpa'
+        ? 'UPI ID'
+        : tab === 'card'
+          ? `Card ••${cardLast4 || '4242'}`
+          : tab === 'netbanking'
+            ? selectedBank
+            : selectedApp;
     await onConfirm({
       gateway_order_id: paymentSession.gateway_order_id,
       payment_id: paymentSession.sandbox_payment_id,
@@ -190,7 +200,7 @@ export default function UpiPaymentModal({ order, paymentSession, busy, initialAp
           </div>
         ) : (
           <div className="space-y-4 p-6">
-            <div className="grid grid-cols-3 gap-1 rounded-xl bg-slate-100 p-1 text-xs font-bold">
+            <div className="grid grid-cols-5 gap-1 rounded-xl bg-slate-100 p-1 text-[11px] font-bold">
               <button
                 type="button"
                 onClick={() => setTab('apps')}
@@ -211,6 +221,20 @@ export default function UpiPaymentModal({ order, paymentSession, busy, initialAp
                 className={`rounded-lg py-2 transition ${tab === 'vpa' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}
               >
                 UPI ID
+              </button>
+              <button
+                type="button"
+                onClick={() => setTab('card')}
+                className={`rounded-lg py-2 transition ${tab === 'card' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}
+              >
+                Card
+              </button>
+              <button
+                type="button"
+                onClick={() => setTab('netbanking')}
+                className={`rounded-lg py-2 transition ${tab === 'netbanking' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}
+              >
+                NetBank
               </button>
             </div>
 
@@ -267,6 +291,43 @@ export default function UpiPaymentModal({ order, paymentSession, busy, initialAp
               </div>
             )}
 
+            {tab === 'card' && (
+              <div className="space-y-2.5 rounded-2xl border border-slate-200 bg-slate-50 p-4">
+                <div className="text-xs font-extrabold text-slate-800">Sandbox Debit / Credit Card</div>
+                <label className="block text-[11px] font-bold text-slate-600">
+                  Test Card Last 4 Digits (Visa / Mastercard / RuPay)
+                  <input
+                    value={cardLast4}
+                    onChange={(e) => setCardLast4(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                    maxLength={4}
+                    placeholder="4242"
+                    className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 font-mono text-sm outline-none focus:border-swiggy-orange"
+                  />
+                </label>
+                <p className="text-[10px] text-slate-500">Set RAZORPAY_KEY_ID in backend/.env to launch live Razorpay Card checkout.</p>
+              </div>
+            )}
+
+            {tab === 'netbanking' && (
+              <div className="space-y-2 rounded-2xl border border-slate-200 bg-slate-50 p-4">
+                <div className="text-xs font-extrabold text-slate-800">Select Bank (Sandbox NetBanking)</div>
+                <div className="grid grid-cols-2 gap-2">
+                  {['SBI NetBanking', 'HDFC Bank', 'ICICI Bank', 'Axis Bank'].map((bank) => (
+                    <button
+                      key={bank}
+                      type="button"
+                      onClick={() => setSelectedBank(bank)}
+                      className={`rounded-xl border px-3 py-2 text-xs font-bold ${
+                        selectedBank === bank ? 'border-swiggy-orange bg-orange-50 text-swiggy-orange' : 'border-slate-200 bg-white text-slate-700'
+                      }`}
+                    >
+                      {bank}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
             {localError && <div role="alert" className="rounded-xl bg-red-50 px-3 py-2 text-xs font-semibold text-red-700">{localError}</div>}
 
             <button
@@ -275,7 +336,7 @@ export default function UpiPaymentModal({ order, paymentSession, busy, initialAp
               onClick={() => void submitSandboxPayment()}
               className="w-full rounded-xl bg-swiggy-orange py-3.5 text-sm font-extrabold text-white shadow-sm transition hover:bg-orange-600 disabled:opacity-60"
             >
-              {busy ? 'Verifying payment…' : `Authorize & Pay ₹${order.total} (${tab === 'apps' ? selectedApp : tab === 'qr' ? 'UPI QR' : 'UPI ID'})`}
+              {busy ? 'Verifying payment…' : `Authorize & Pay ₹${order.total} (${tab === 'apps' ? selectedApp : tab === 'qr' ? 'UPI QR' : tab === 'card' ? `Card ••${cardLast4 || '4242'}` : tab === 'netbanking' ? selectedBank : 'UPI ID'})`}
             </button>
 
             <p className="text-center text-[10px] leading-relaxed text-slate-400">

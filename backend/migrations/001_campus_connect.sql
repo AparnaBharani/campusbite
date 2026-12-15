@@ -85,8 +85,8 @@ CREATE TABLE IF NOT EXISTS orders (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- Enforce 1 active order per student at the database level
-CREATE UNIQUE INDEX IF NOT EXISTS orders_one_active_per_student_idx
+-- Fast active-order lookup per student (concurrent cap enforced in API layer)
+CREATE INDEX IF NOT EXISTS orders_active_per_student_idx
   ON orders(student)
   WHERE status NOT IN ('DELIVERED', 'CANCELLED');
 

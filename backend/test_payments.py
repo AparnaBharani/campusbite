@@ -13,6 +13,7 @@ if str(BACKEND_DIR) not in sys.path:
 
 import main  # noqa: E402
 import payments  # noqa: E402
+from store import reset_parity_memory  # noqa: E402
 from auth import ACCOUNTS, login, register_student, resolve_session  # noqa: E402
 from models import (  # noqa: E402
     AcceptOrderRequest,
@@ -53,6 +54,8 @@ class PaymentFlowTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         main.orders.clear()
         main.dispatcher.reset_for_tests()
+        main.menu[:] = [main.enrich_menu_item(dict(item)) for item in main.DEFAULT_MENU]
+        reset_parity_memory()
         main.simulator = FakeSimulator()
 
     def test_config_modes_and_signatures(self) -> None:
@@ -114,7 +117,7 @@ class PaymentFlowTests(unittest.IsolatedAsyncioTestCase):
 
             session = await main.create_order_payment(order_id, account=student)
             self.assertEqual(session["mode"], "sandbox")
-            self.assertEqual(session["amount"], 7000)  # 45 + 25 = 70 INR -> 7000 paise
+            self.assertEqual(session["amount"], 7700)  # 45 item + 5 pkg + 25 delivery + 2 GST = 77 INR -> 7700 paise
             self.assertIsNotNone(session["sandbox_payment_id"])
             self.assertIsNotNone(session["sandbox_signature"])
 
@@ -149,7 +152,7 @@ class PaymentFlowTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(verified["rider_id"], "RIDER-01")
             self.assertIsNotNone(verified["otp"])
 
-    async def test_single_active_order_and_pay_before_canteen_accept(self) -> None:
+    async def test_multi_active_orders_cap_and_pay_before_canteen_accept(self) -> None:
         student = ACCOUNTS["CB.SC.U4AIE24220"]
         canteen = ACCOUNTS["MC"]
 
@@ -163,8 +166,27 @@ class PaymentFlowTests(unittest.IsolatedAsyncioTestCase):
                 account=student,
             )
 
-            # Second active order must be blocked.
-            with self.assertRaises(main.HTTPException) as dup_exc:
+            # Up to 3 concurrent active orders are supported (e.g., food + drinks); 4th must be blocked with 409.
+            second_concurrent = await main.create_order(
+                CreateOrderRequest(
+                    canteen="IT Canteen",
+                    destination="Gargi Bhavanam",
+                    items=[OrderItemInput(item_id=5, quantity=1)],
+                ),
+                account=student,
+            )
+            third_concurrent = await main.create_order(
+                CreateOrderRequest(
+                    canteen="MBA Canteen",
+                    destination="Gargi Bhavanam",
+                    items=[OrderItemInput(item_id=3, quantity=1)],
+                ),
+                account=student,
+            )
+            self.assertNotEqual(second_concurrent["id"], first["id"])
+            self.assertNotEqual(third_concurrent["id"], first["id"])
+
+            with self.assertRaises(main.HTTPException) as cap_exc:
                 await main.create_order(
                     CreateOrderRequest(
                         canteen="Main Canteen",
@@ -173,7 +195,11 @@ class PaymentFlowTests(unittest.IsolatedAsyncioTestCase):
                     ),
                     account=student,
                 )
-            self.assertEqual(dup_exc.exception.status_code, 409)
+            self.assertEqual(cap_exc.exception.status_code, 409)
+
+            # Free the 2 extra slots so payment & cancellation assertions continue cleanly.
+            await main.cancel_order(second_concurrent["id"], CancelOrderRequest(reason=CancelReason.STUDENT_CANCELLED), account=student)
+            await main.cancel_order(third_concurrent["id"], CancelOrderRequest(reason=CancelReason.STUDENT_CANCELLED), account=student)
 
             # Student pays immediately while order is PLACED -> confirmed & rider dispatched right away.
             session = await main.create_order_payment(first["id"], account=student)

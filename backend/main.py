@@ -49,20 +49,27 @@ from models import (
     AcceptOrderRequest,
     AutoAssignRequest,
     BulkMenuAvailabilityRequest,
+    CampusOneToggleRequest,
     CancelOrderRequest,
     CancelReason,
     ConfirmUtrRequest,
+    CouponPreviewRequest,
     CreateMenuItemRequest,
     CreateOrderRequest,
     CreatePaymentResponse,
+    CreateReviewRequest,
+    CreateSupportTicketRequest,
     LoginRequest,
     LoginResponse,
     ManualAssignRequest,
     OrderStatus,
     RegisterRequest,
     RequestOtpRequest,
+    ResolveSupportTicketRequest,
     Role,
+    SavedAddressRequest,
     ScaleUsersRequest,
+    SendOrderMessageRequest,
     SetPasswordRequest,
     SimulateDropRequest,
     SubmitUtrRequest,
@@ -70,6 +77,13 @@ from models import (
     VerifyEmailOtpRequest,
     VerifyOtpRequest,
     VerifyPaymentRequest,
+    WalletTopupRequest,
+)
+from parity import (
+    MAX_CONCURRENT_ACTIVE_ORDERS,
+    calculate_order_bill,
+    enrich_menu_item,
+    normalize_selected_unit_price,
 )
 from payments import (
     create_gateway_order,
@@ -109,6 +123,21 @@ from store import (
     db_update_menu_item,
     db_update_order,
     db_utr_exists,
+    store_add_order_message,
+    store_adjust_wallet,
+    store_create_support_ticket,
+    store_delete_address,
+    store_get_coupon,
+    store_get_profile,
+    store_list_addresses,
+    store_list_coupons,
+    store_list_order_messages,
+    store_list_reviews,
+    store_list_support_tickets,
+    store_resolve_support_ticket,
+    store_save_address,
+    store_save_review,
+    store_set_campus_one,
 )
 
 logging.basicConfig(level=logging.INFO)
@@ -118,7 +147,7 @@ simulator: GpsSimulator | None = None
 dispatcher = DispatchTracker()
 orders: dict[str, dict[str, Any]] = {}
 connections: dict[WebSocket, Account] = {}
-menu: list[dict[str, Any]] = [dict(item) for item in DEFAULT_MENU]
+menu: list[dict[str, Any]] = [enrich_menu_item(dict(item)) for item in DEFAULT_MENU]
 
 
 def now_iso() -> str:
@@ -248,7 +277,7 @@ def auto_progress_demo_orders() -> list[dict[str, Any]]:
     now = time.time()
     changed: list[dict[str, Any]] = []
     for order in list(orders.values()):
-        if order["status"] == OrderStatus.PREPARING.value and order.get("payment_status") == "PAID" and not order.get("rider_id"):
+        if order["status"] == OrderStatus.PREPARING.value and (order.get("payment_status") == "PAID" or order.get("payment_mode") == "cod") and not order.get("rider_id"):
             if auto_dispatch_enabled and order.get("auto_dispatch_eligible", True):
                 jit = compute_jit_status(order, dispatcher.riders, now=now)
                 if jit["ready_for_dispatch"]:
@@ -630,7 +659,7 @@ async def create_menu_item(
         raise HTTPException(409, f"{body.name} is already on the {body.canteen} menu")
 
     next_id = max((int(item["id"]) for item in menu), default=0) + 1
-    new_item: dict[str, Any] = {
+    new_item: dict[str, Any] = enrich_menu_item({
         "id": next_id,
         "name": body.name,
         "canteen": body.canteen,
@@ -640,7 +669,9 @@ async def create_menu_item(
         "rating": 4.5,
         "available": body.available,
         "prep_minutes": body.prep_minutes,
-    }
+        "description": body.description,
+        "allergens": body.allergens,
+    })
     if is_db_enabled():
         new_item = await run_db(db_insert_menu_item, new_item)
     menu.append(new_item)
@@ -683,6 +714,10 @@ async def update_menu_item(
         MENU_PREP_MINUTES[item_id] = item["prep_minutes"]
     if "available" in updates:
         item["available"] = bool(updates["available"])
+    if "description" in updates:
+        item["description"] = str(updates["description"]).strip()
+    if "allergens" in updates:
+        item["allergens"] = list(updates["allergens"])
 
     if is_db_enabled():
         await run_db(db_update_menu_item, item)
@@ -738,7 +773,93 @@ async def get_campus_locations() -> dict[str, Any]:
     return {
         "canteens": list(CANTEENS.keys()),
         "destinations": list(DESTINATIONS.keys()),
+        "canteen_coords": {k: list(v) for k, v in CANTEENS.items()},
+        "destination_coords": {k: list(v) for k, v in DESTINATIONS.items()},
     }
+
+
+@app.get("/api/coupons")
+async def get_coupons(_: Account = Depends(current_account)) -> list[dict[str, Any]]:
+    return await run_db(store_list_coupons) if is_db_enabled() else store_list_coupons()
+
+
+@app.post("/api/coupons/preview")
+async def preview_coupon_bill(body: CouponPreviewRequest, account: Account = Depends(require_role(Role.STUDENT))) -> dict[str, Any]:
+    catalog = {item["id"]: item for item in menu if item["available"]}
+    subtotal = 0
+    for requested in body.items:
+        item = catalog.get(requested.item_id)
+        if not item or item["canteen"] != body.canteen:
+            raise HTTPException(422, "Cart items must be available from the selected canteen")
+        unit_price, _, _ = normalize_selected_unit_price(
+            item,
+            requested.variant_label,
+            [a.model_dump() for a in requested.addons],
+        )
+        subtotal += unit_price * requested.quantity
+
+    profile = await run_db(store_get_profile, account.credential) if is_db_enabled() else store_get_profile(account.credential)
+    coupon = (await run_db(store_get_coupon, body.coupon_code) if is_db_enabled() else store_get_coupon(body.coupon_code)) if body.coupon_code else None
+    bill = calculate_order_bill(
+        subtotal,
+        canteen=body.canteen,
+        coupon=coupon,
+        coupon_code=body.coupon_code,
+        tip=body.rider_tip,
+        campus_one_member=bool(profile["campus_one_member"]),
+        wallet_balance=int(profile["wallet_balance"]),
+        use_wallet=body.use_wallet,
+    )
+    return {**bill, "wallet_balance": int(profile["wallet_balance"]), "campus_one_member": bool(profile["campus_one_member"])}
+
+
+@app.get("/api/profile/summary")
+async def get_profile_summary(account: Account = Depends(current_account)) -> dict[str, Any]:
+    profile = await run_db(store_get_profile, account.credential) if is_db_enabled() else store_get_profile(account.credential)
+    addresses = await run_db(store_list_addresses, account.credential) if is_db_enabled() else store_list_addresses(account.credential)
+    return {**profile, "saved_addresses": addresses}
+
+
+@app.post("/api/profile/campus-one")
+async def toggle_campus_one(body: CampusOneToggleRequest, account: Account = Depends(require_role(Role.STUDENT))) -> dict[str, Any]:
+    return await run_db(store_set_campus_one, account.credential, body.active) if is_db_enabled() else store_set_campus_one(account.credential, body.active)
+
+
+@app.post("/api/profile/wallet/topup")
+async def topup_wallet(body: WalletTopupRequest, account: Account = Depends(require_role(Role.STUDENT))) -> dict[str, Any]:
+    balance = (
+        await run_db(store_adjust_wallet, account.credential, body.amount, "Campus Wallet top-up")
+        if is_db_enabled()
+        else store_adjust_wallet(account.credential, body.amount, "Campus Wallet top-up")
+    )
+    return {"wallet_balance": balance}
+
+
+@app.get("/api/addresses")
+async def list_addresses(account: Account = Depends(current_account)) -> list[dict[str, Any]]:
+    return await run_db(store_list_addresses, account.credential) if is_db_enabled() else store_list_addresses(account.credential)
+
+
+@app.post("/api/addresses")
+async def save_address(body: SavedAddressRequest, account: Account = Depends(require_role(Role.STUDENT))) -> dict[str, Any]:
+    if body.landmark not in DESTINATIONS:
+        raise HTTPException(422, "Choose a valid campus landmark for your saved address")
+    coords = DESTINATIONS[body.landmark]
+    lon = body.lon if body.lon is not None else coords[0]
+    lat = body.lat if body.lat is not None else coords[1]
+    return (
+        await run_db(store_save_address, account.credential, label=body.label, landmark=body.landmark, note=body.note, lat=lat, lon=lon)
+        if is_db_enabled()
+        else store_save_address(account.credential, label=body.label, landmark=body.landmark, note=body.note, lat=lat, lon=lon)
+    )
+
+
+@app.delete("/api/addresses/{addr_id}")
+async def delete_address(addr_id: str, account: Account = Depends(require_role(Role.STUDENT))) -> dict[str, bool]:
+    ok = await run_db(store_delete_address, account.credential, addr_id) if is_db_enabled() else store_delete_address(account.credential, addr_id)
+    if not ok:
+        raise HTTPException(404, "Saved address not found")
+    return {"deleted": True}
 
 
 @app.get("/api/orders")
@@ -761,14 +882,14 @@ async def get_orders(account: Account = Depends(current_account)) -> list[dict[s
 @app.post("/api/orders")
 async def create_order(body: CreateOrderRequest, account: Account = Depends(require_role(Role.STUDENT))) -> dict[str, Any]:
     terminal_statuses = (OrderStatus.DELIVERED.value, OrderStatus.CANCELLED.value)
-    active_order = next(
-        (item for item in orders.values() if item["student"] == account.credential and item["status"] not in terminal_statuses),
-        None,
-    )
-    if active_order:
+    active_orders = [
+        item for item in orders.values()
+        if item["student"] == account.credential and item["status"] not in terminal_statuses
+    ]
+    if len(active_orders) >= MAX_CONCURRENT_ACTIVE_ORDERS:
         raise HTTPException(
             409,
-            f"You already have an active order (#{active_order['id']}). Only one active order is allowed at a time.",
+            f"Maximum {MAX_CONCURRENT_ACTIVE_ORDERS} concurrent active orders reached. Complete or cancel an active order first.",
         )
     if body.canteen not in CANTEENS:
         raise HTTPException(422, "Choose a listed campus canteen")
@@ -776,40 +897,132 @@ async def create_order(body: CreateOrderRequest, account: Account = Depends(requ
         raise HTTPException(422, "Choose a listed campus destination")
     catalog = {item["id"]: item for item in menu if item["available"]}
     selected = []
+    subtotal = 0
     for requested in body.items:
         item = catalog.get(requested.item_id)
         if not item or item["canteen"] != body.canteen:
             raise HTTPException(422, "Cart items must be available from the selected canteen")
-        selected.append({"item_id": item["id"], "name": item["name"], "quantity": requested.quantity,
-                         "unit_price": item["price"], "vegetarian": item["vegetarian"]})
+        unit_price, chosen_variant, resolved_addons = normalize_selected_unit_price(
+            item,
+            requested.variant_label,
+            [a.model_dump() for a in requested.addons],
+        )
+        subtotal += unit_price * requested.quantity
+        selected.append(
+            {
+                "item_id": item["id"],
+                "name": item["name"],
+                "quantity": requested.quantity,
+                "unit_price": unit_price,
+                "vegetarian": item["vegetarian"],
+                "variant_label": chosen_variant,
+                "addons": resolved_addons,
+            }
+        )
+
+    profile = await run_db(store_get_profile, account.credential) if is_db_enabled() else store_get_profile(account.credential)
+    coupon = (await run_db(store_get_coupon, body.coupon_code) if is_db_enabled() else store_get_coupon(body.coupon_code)) if body.coupon_code else None
+    bill = calculate_order_bill(
+        subtotal,
+        canteen=body.canteen,
+        coupon=coupon,
+        coupon_code=body.coupon_code,
+        tip=body.rider_tip,
+        campus_one_member=bool(profile["campus_one_member"]),
+        wallet_balance=int(profile["wallet_balance"]),
+        use_wallet=body.use_wallet or body.payment_channel == "wallet",
+    )
+    if body.coupon_code and bill["coupon_error"]:
+        raise HTTPException(422, bill["coupon_error"])
+    if body.payment_channel == "wallet" and bill["to_pay"] > 0:
+        raise HTTPException(409, f"Wallet balance (₹{profile['wallet_balance']}) is less than order total ₹{bill['grand_total']}. Enable partial wallet + UPI instead.")
+
+    oid = str(uuid4())[:8].upper()
+    wallet_used = int(bill["wallet_used"])
+    if wallet_used > 0 and not is_db_enabled():
+        store_adjust_wallet(account.credential, -wallet_used, f"Applied to Order #{oid}", order_id=oid)
+
     timestamp = now_iso()
     item_prep = max(
         (int(catalog[item["item_id"]].get("prep_minutes") or MENU_PREP_MINUTES.get(item["item_id"], 4)) for item in selected),
         default=4,
     )
-    order = {"id": str(uuid4())[:8].upper(), "student": account.credential, "canteen": body.canteen,
-             "destination": body.destination, "items": selected,
-             "total": sum(item["quantity"] * item["unit_price"] for item in selected) + 25,
-             "status": OrderStatus.PLACED.value, "cancel_reason": None, "payment_status": "UNPAID",
-             "paid_to": None, "payment_gateway": None, "payment_method": None, "payment_app": None,
-             "payment_id": None, "payment_utr": None, "payment_note": None,
-             "gateway_order_id": None, "upi_id": None, "payment_mode": None,
-             "otp": None, "rider_id": None, "rider_name": None,
-             "rider_status": None, "rider_accepted": False, "rider_requested_at": None,
-             "canteen_confirmed": False,
-             "prep_minutes": item_prep, "prep_duration_sec": item_prep * 60, "prep_remaining_sec": item_prep * 60, "prep_started_at": None,
-             "ready_for_pickup": False, "batch_id": None, "batch_size": 1, "batched_with": [],
-             "delivery_slot": body.delivery_slot, "jit_state": None, "jit_hold_min": 0.0, "estimated_delivery_min": 0.0,
-             "travel_eta_sec": 0, "total_eta_min": 0, "remaining_meters": 0, "pickup_remaining_meters": 0, "road_distance_m": 0,
-             "created_at": timestamp, "updated_at": timestamp}
+    covered_by_wallet = wallet_used > 0 and bill["to_pay"] == 0
+    order = {
+        "id": oid,
+        "student": account.credential,
+        "canteen": body.canteen,
+        "destination": body.destination,
+        "items": selected,
+        "total": bill["grand_total"] if covered_by_wallet else bill["to_pay"],
+        "grand_total": bill["grand_total"],
+        "packaging_fee": bill["packaging_fee"],
+        "gst_amount": bill["gst_amount"],
+        "delivery_fee": bill["delivery_fee"],
+        "discount_amount": bill["discount_amount"],
+        "rider_tip": bill["rider_tip"],
+        "wallet_used": wallet_used,
+        "coupon_code": bill["applied_coupon"],
+        "cooking_instructions": (body.cooking_instructions or "").strip() or None,
+        "delivery_instructions": (body.delivery_instructions or "").strip() or None,
+        "no_contact_delivery": bool(body.no_contact_delivery),
+        "payment_channel": "wallet" if covered_by_wallet else body.payment_channel,
+        "refund_status": "NONE",
+        "refund_amount": 0,
+        "status": OrderStatus.PLACED.value,
+        "cancel_reason": None,
+        "payment_status": "PAID" if covered_by_wallet else "UNPAID",
+        "paid_to": body.canteen if covered_by_wallet else None,
+        "payment_gateway": "campus_wallet" if covered_by_wallet else None,
+        "payment_method": "wallet" if covered_by_wallet else None,
+        "payment_app": "Campus Wallet" if covered_by_wallet else None,
+        "payment_id": f"WLT-{oid}" if covered_by_wallet else None,
+        "payment_utr": None,
+        "payment_note": None,
+        "gateway_order_id": None,
+        "upi_id": None,
+        "payment_mode": "wallet" if covered_by_wallet else None,
+        "otp": None,
+        "rider_id": None,
+        "rider_name": None,
+        "rider_status": None,
+        "rider_accepted": False,
+        "rider_requested_at": None,
+        "canteen_confirmed": False,
+        "prep_minutes": item_prep,
+        "prep_duration_sec": item_prep * 60,
+        "prep_remaining_sec": item_prep * 60,
+        "prep_started_at": None,
+        "ready_for_pickup": False,
+        "batch_id": None,
+        "batch_size": 1,
+        "batched_with": [],
+        "delivery_slot": body.delivery_slot,
+        "jit_state": None,
+        "jit_hold_min": 0.0,
+        "estimated_delivery_min": 0.0,
+        "travel_eta_sec": 0,
+        "total_eta_min": 0,
+        "remaining_meters": 0,
+        "pickup_remaining_meters": 0,
+        "road_distance_m": 0,
+        "created_at": timestamp,
+        "updated_at": timestamp,
+    }
     orders[order["id"]] = order
+    if covered_by_wallet:
+        _dispatch_paid_order(order, fast_demo=True)
     try:
         if is_db_enabled():
             await run_db(db_insert_order, order)
+            if wallet_used > 0:
+                await run_db(store_adjust_wallet, account.credential, -wallet_used, f"Applied to Order #{oid}", order_id=oid)
             await run_db(db_record_demand, selected)
             await cache_delete_prefix(f"recommendations:{account.credential}")
     except Exception:
         orders.pop(order["id"], None)
+        if wallet_used > 0 and not is_db_enabled():
+            store_adjust_wallet(account.credential, wallet_used, f"Rollback failed order #{oid}", order_id=None)
         raise
     dispatcher.emit_event(
         "OrderCreated",
@@ -826,7 +1039,9 @@ async def cancel_order(order_id: str, body: CancelOrderRequest, account: Account
     if account.role == Role.STUDENT:
         if order["status"] not in (OrderStatus.PLACED.value, OrderStatus.AVAILABLE_PENDING_PAYMENT.value):
             raise HTTPException(409, "You can only cancel an order before preparation starts")
-        if order["payment_status"] != "UNPAID":
+        if order["payment_status"] == "PENDING_VERIFICATION":
+            raise HTTPException(409, "Orders with pending UTR verification can only be cancelled by the canteen or admin")
+        if order["payment_status"] != "UNPAID" and order.get("payment_mode") != "wallet":
             raise HTTPException(409, "Orders with submitted or verified payments can only be cancelled by the canteen or admin")
         reason = CancelReason.STUDENT_CANCELLED.value
     else:
@@ -838,6 +1053,21 @@ async def cancel_order(order_id: str, body: CancelOrderRequest, account: Account
         ):
             raise HTTPException(409, "An order can only be cancelled before handover to the rider")
         reason = body.reason.value
+
+    refund_due = 0
+    if order.get("refund_status") != "CREDITED_TO_WALLET":
+        if order["payment_status"] == "PAID":
+            refund_due = int(order.get("grand_total") or order["total"])
+        elif int(order.get("wallet_used") or 0) > 0:
+            refund_due = int(order["wallet_used"])
+
+    if refund_due > 0:
+        if is_db_enabled():
+            await run_db(store_adjust_wallet, order["student"], refund_due, f"Auto-refund for cancelled order #{order['id']}", order_id=order["id"])
+        else:
+            store_adjust_wallet(order["student"], refund_due, f"Auto-refund for cancelled order #{order['id']}", order_id=order["id"])
+        order.update(refund_status="CREDITED_TO_WALLET", refund_amount=refund_due)
+
     order.update(status=OrderStatus.CANCELLED.value, cancel_reason=reason, updated_at=now_iso())
     if simulator and order.get("rider_id"):
         simulator.release(order["rider_id"], order["id"])
@@ -948,7 +1178,7 @@ def _dispatch_paid_order(order: dict[str, Any], *, fast_demo: bool = False) -> N
 async def accept_order(order_id: str, body: AcceptOrderRequest = AcceptOrderRequest(), account: Account = Depends(require_role(Role.CANTEEN, Role.ADMIN))) -> dict[str, Any]:
     order = await allowed_order(order_id, account, (Role.CANTEEN, Role.ADMIN), canteen_action=True)
     if order["status"] != OrderStatus.PLACED.value:
-        if order["payment_status"] == "PAID" and order["status"] in (
+        if (order["payment_status"] == "PAID" or order.get("payment_mode") == "cod") and order["status"] in (
             OrderStatus.PREPARING.value,
             OrderStatus.PREPARING_AWAITING_RIDER.value,
             OrderStatus.RIDER_AT_CANTEEN.value,
@@ -978,7 +1208,7 @@ async def accept_order(order_id: str, body: AcceptOrderRequest = AcceptOrderRequ
         f"Canteen accepted #{order['id']} with {body.prep_minutes}m prep",
         order_id=order["id"],
     )
-    if order["payment_status"] == "PAID":
+    if order["payment_status"] == "PAID" or order.get("payment_mode") == "cod":
         _dispatch_paid_order(order)
     else:
         order.update(status=OrderStatus.AVAILABLE_PENDING_PAYMENT.value)
@@ -1007,7 +1237,8 @@ async def ready_order(order_id: str, account: Account = Depends(require_role(Rol
         updated_at=now_iso(),
     )
     if order["status"] in (OrderStatus.PLACED.value, OrderStatus.AVAILABLE_PENDING_PAYMENT.value):
-        order.update(status=OrderStatus.PREPARING.value if order["payment_status"] == "PAID" else OrderStatus.AVAILABLE_PENDING_PAYMENT.value)
+        is_ready_to_cook = order["payment_status"] == "PAID" or order.get("payment_mode") == "cod"
+        order.update(status=OrderStatus.PREPARING.value if is_ready_to_cook else OrderStatus.AVAILABLE_PENDING_PAYMENT.value)
     dispatcher.emit_event(
         "PrepStarted",
         f"Order #{order['id']} marked Ready for Pickup at {order['canteen']} (JIT Hold cleared)",
@@ -1357,6 +1588,42 @@ async def pay_order(order_id: str, account: Account = Depends(require_role(Role.
     return order_view(order, account)
 
 
+@app.post("/api/orders/{order_id}/payment/cod")
+async def pay_order_cod(order_id: str, account: Account = Depends(require_role(Role.STUDENT))) -> dict[str, Any]:
+    order = await allowed_order(order_id, account, (Role.STUDENT,))
+    if order["payment_status"] == "PAID":
+        raise HTTPException(409, "This order has already been paid")
+    if order["status"] not in (OrderStatus.PLACED.value, OrderStatus.AVAILABLE_PENDING_PAYMENT.value):
+        raise HTTPException(409, "COD can only be selected before dispatch starts")
+    if not simulator:
+        raise HTTPException(503, "Rider dispatch is starting; try again shortly")
+    was_placed = order["status"] == OrderStatus.PLACED.value
+    order.update(
+        payment_mode="cod",
+        payment_method="cod",
+        payment_channel="cod",
+        payment_app="Cash on Delivery",
+        payment_gateway="cash_on_delivery",
+        payment_note=f"Collect ₹{order['total']} cash/UPI on delivery",
+        updated_at=now_iso(),
+    )
+    _dispatch_paid_order(order, fast_demo=was_placed)
+    await persist_order(
+        order,
+        event={
+            "gateway": "cash_on_delivery",
+            "event_type": "cod_confirmed",
+            "gateway_order_id": None,
+            "payment_id": None,
+            "utr": None,
+            "amount_paise": int(order["total"]) * 100,
+            "status": "COD_CONFIRMED",
+        },
+    )
+    await broadcast()
+    return order_view(order, account)
+
+
 @app.post("/api/orders/{order_id}/rider-accept")
 async def rider_accept(order_id: str, account: Account = Depends(require_role(Role.RIDER))) -> dict[str, Any]:
     order = await allowed_order(order_id, account, (Role.RIDER,))
@@ -1417,6 +1684,13 @@ async def verify_otp(order_id: str, body: VerifyOtpRequest, account: Account = D
         raise HTTPException(409, "Mark arrival at the hostel before verifying delivery")
     if not secrets.compare_digest(order["otp"] or "", body.otp):
         raise HTTPException(400, "Invalid OTP. Ask the student for their 4-digit delivery code.")
+    if order.get("payment_mode") == "cod" and order["payment_status"] != "PAID":
+        order.update(
+            payment_status="PAID",
+            paid_to=order["canteen"],
+            payment_id=f"COD-{order['id']}",
+            payment_app="Cash on Delivery",
+        )
     order.update(status=OrderStatus.DELIVERED.value, updated_at=now_iso())
     rid = order.get("rider_id") or account.rider_id or "RIDER-01"
     if simulator:
@@ -1425,6 +1699,147 @@ async def verify_otp(order_id: str, body: VerifyOtpRequest, account: Account = D
     await persist_order(order)
     await broadcast()
     return order_view(order, account)
+
+
+@app.post("/api/orders/{order_id}/review")
+async def review_order(
+    order_id: str,
+    body: CreateReviewRequest,
+    account: Account = Depends(require_role(Role.STUDENT)),
+) -> dict[str, Any]:
+    order = await allowed_order(order_id, account, (Role.STUDENT,))
+    if order["status"] != OrderStatus.DELIVERED.value:
+        raise HTTPException(409, "You can rate an order after delivery is completed")
+    review = (
+        await run_db(
+            store_save_review,
+            order,
+            food_rating=body.food_rating,
+            rider_rating=body.rider_rating,
+            tags=body.tags,
+            comment=body.comment,
+            menu_list=menu,
+        )
+        if is_db_enabled()
+        else store_save_review(
+            order,
+            food_rating=body.food_rating,
+            rider_rating=body.rider_rating,
+            tags=body.tags,
+            comment=body.comment,
+            menu_list=menu,
+        )
+    )
+    if is_db_enabled():
+        menu[:] = await run_db(db_load_menu)
+    await _invalidate_catalog_caches()
+    await broadcast()
+    return review
+
+
+@app.get("/api/reviews")
+async def list_reviews(
+    canteen: str | None = None,
+    rider_id: str | None = None,
+    account: Account = Depends(current_account),
+) -> list[dict[str, Any]]:
+    student_filter = account.credential if account.role == Role.STUDENT and not canteen and not rider_id else None
+    rider_filter = account.rider_id if account.role == Role.RIDER and not rider_id else rider_id
+    return (
+        await run_db(store_list_reviews, canteen=canteen, rider_id=rider_filter, student=student_filter)
+        if is_db_enabled()
+        else store_list_reviews(canteen=canteen, rider_id=rider_filter, student=student_filter)
+    )
+
+
+@app.get("/api/orders/{order_id}/messages")
+async def list_order_messages(
+    order_id: str,
+    account: Account = Depends(require_role(Role.STUDENT, Role.RIDER, Role.ADMIN)),
+) -> list[dict[str, Any]]:
+    await allowed_order(order_id, account, (Role.STUDENT, Role.RIDER, Role.ADMIN))
+    return await run_db(store_list_order_messages, order_id) if is_db_enabled() else store_list_order_messages(order_id)
+
+
+@app.post("/api/orders/{order_id}/messages")
+async def post_order_message(
+    order_id: str,
+    body: SendOrderMessageRequest,
+    account: Account = Depends(require_role(Role.STUDENT, Role.RIDER, Role.ADMIN)),
+) -> dict[str, Any]:
+    await allowed_order(order_id, account, (Role.STUDENT, Role.RIDER, Role.ADMIN))
+    msg = (
+        await run_db(
+            store_add_order_message,
+            order_id,
+            sender_role=account.role.value,
+            sender_name=account.name.split(" (")[0],
+            body=body.body,
+        )
+        if is_db_enabled()
+        else store_add_order_message(
+            order_id,
+            sender_role=account.role.value,
+            sender_name=account.name.split(" (")[0],
+            body=body.body,
+        )
+    )
+    await broadcast()
+    return msg
+
+
+@app.get("/api/support/tickets")
+async def list_support_tickets(account: Account = Depends(require_role(Role.STUDENT, Role.ADMIN, Role.CANTEEN))) -> list[dict[str, Any]]:
+    return await run_db(store_list_support_tickets, account) if is_db_enabled() else store_list_support_tickets(account)
+
+
+@app.post("/api/support/tickets")
+async def create_support_ticket(
+    body: CreateSupportTicketRequest,
+    account: Account = Depends(require_role(Role.STUDENT)),
+) -> dict[str, Any]:
+    if body.order_id:
+        await allowed_order(body.order_id, account, (Role.STUDENT,))
+    return (
+        await run_db(
+            store_create_support_ticket,
+            student=account.credential,
+            order_id=body.order_id,
+            category=body.category,
+            message=body.message,
+        )
+        if is_db_enabled()
+        else store_create_support_ticket(
+            student=account.credential,
+            order_id=body.order_id,
+            category=body.category,
+            message=body.message,
+        )
+    )
+
+
+@app.post("/api/support/tickets/{ticket_id}/resolve")
+async def resolve_support_ticket(
+    ticket_id: str,
+    body: ResolveSupportTicketRequest,
+    _: Account = Depends(require_role(Role.ADMIN)),
+) -> dict[str, Any]:
+    return (
+        await run_db(
+            store_resolve_support_ticket,
+            ticket_id,
+            status=body.status,
+            resolution_note=body.resolution_note,
+            refund_amount=body.refund_amount,
+        )
+        if is_db_enabled()
+        else store_resolve_support_ticket(
+            ticket_id,
+            status=body.status,
+            resolution_note=body.resolution_note,
+            refund_amount=body.refund_amount,
+        )
+    )
 
 
 @app.get("/api/dispatch/utilization")
@@ -1479,7 +1894,7 @@ async def dispatch_auto_assign(
         for order in orders.values():
             if order.get("rider_id"):
                 continue
-            if order.get("payment_status") != "PAID":
+            if order.get("payment_status") != "PAID" and order.get("payment_mode") != "cod":
                 continue
             if order["status"] not in (OrderStatus.PLACED.value, OrderStatus.PREPARING.value, OrderStatus.PREPARING_AWAITING_RIDER.value):
                 continue

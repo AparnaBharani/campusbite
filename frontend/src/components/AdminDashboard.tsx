@@ -4,14 +4,16 @@ import {
   autoAssignDispatch,
   getAdminStats,
   getDispatchState,
+  listSupportTickets,
   manualAssignDispatch,
   markOrderReady,
+  resolveSupportTicket,
   restoreDispatchRider,
   scaleAdminUsers,
   simulatePeakBurst,
   simulateRiderDrop,
 } from '../api';
-import type { AdminStats, CampusGeoJSON, CancelReason, DispatchState, LiveSnapshot, Order, Session } from '../types';
+import type { AdminStats, CampusGeoJSON, CancelReason, DispatchState, LiveSnapshot, Order, Session, SupportTicket } from '../types';
 import LazyCampus3DMap from './LazyCampus3DMap';
 
 interface Props { session: Session; orders: Order[]; campus: CampusGeoJSON | null; live: LiveSnapshot | null; onRefresh: () => Promise<void> }
@@ -33,6 +35,9 @@ export default function AdminDashboard({ session, orders, campus, live, onRefres
   const [manualRiderById, setManualRiderById] = useState<Record<string, string>>({});
   const [stats, setStats] = useState<AdminStats | null>(null);
   const [dispatch, setDispatch] = useState<DispatchState | null>(null);
+  const [tickets, setTickets] = useState<SupportTicket[]>([]);
+  const [ticketRefundById, setTicketRefundById] = useState<Record<string, string>>({});
+  const [ticketNoteById, setTicketNoteById] = useState<Record<string, string>>({});
   const [forceJit, setForceJit] = useState(false);
   const [logOpen, setLogOpen] = useState(true);
   const [notice, setNotice] = useState('');
@@ -41,12 +46,14 @@ export default function AdminDashboard({ session, orders, campus, live, onRefres
 
   const refreshDispatch = useCallback(async () => {
     try {
-      const [st, ds] = await Promise.all([
+      const [st, ds, tkts] = await Promise.all([
         getAdminStats(session.token),
         getDispatchState(session.token),
+        listSupportTickets(session.token),
       ]);
       setStats(st);
       setDispatch(ds);
+      setTickets(tkts);
     } catch {
       /* Ignore transient refresh failures during rapid polling. */
     }
@@ -148,6 +155,25 @@ export default function AdminDashboard({ session, orders, campus, live, onRefres
       setNotice(`${riderId} restored to active dispatch fleet.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not restore rider');
+    } finally {
+      setBusyId('');
+    }
+  }
+
+  async function handleResolveTicket(ticketId: string) {
+    setBusyId(ticketId); setError(''); setNotice('');
+    try {
+      const refund = Math.max(0, Number(ticketRefundById[ticketId] ?? '0') || 0);
+      const note = (ticketNoteById[ticketId] ?? 'Resolved by Campus Ops').trim();
+      const updated = await resolveSupportTicket(session.token, ticketId, {
+        status: 'RESOLVED',
+        resolution_note: note,
+        refund_amount: refund,
+      });
+      setTickets((prev) => prev.map((t) => (t.id === ticketId ? updated : t)));
+      setNotice(`Resolved support ticket #${ticketId}${updated.refund_credited > 0 ? ` (+₹${updated.refund_credited} wallet credit)` : ''}.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not resolve ticket');
     } finally {
       setBusyId('');
     }
@@ -421,6 +447,67 @@ export default function AdminDashboard({ session, orders, campus, live, onRefres
             );
           })}
           {!orders.length && <p className="rounded-xl bg-white p-8 text-center text-xs text-slate-500">No orders have been placed.</p>}
+        </div>
+      </section>
+
+      <section className="rounded-2xl border border-slate-100 bg-white p-5 shadow-card">
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <h2 className="text-base font-extrabold">Student Support Tickets &amp; Wallet Refunds</h2>
+            <p className="mt-0.5 text-[11px] text-slate-500">Review missing-item/delay reports and issue instant Campus Wallet credits</p>
+          </div>
+          <span className="rounded-full bg-orange-50 px-3 py-1 text-xs font-extrabold text-swiggy-orange">
+            {tickets.filter((t) => t.status !== 'RESOLVED').length} Open
+          </span>
+        </div>
+        <div className="mt-4 space-y-3">
+          {tickets.map((t) => (
+            <div key={t.id} className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-extrabold text-swiggy-ink">
+                  #{t.id} · {t.student} · {t.category.replaceAll('_', ' ')}{t.order_id ? ` · Order #${t.order_id}` : ''}
+                </span>
+                <span className={`rounded-full px-2.5 py-0.5 text-[10px] font-extrabold ${
+                  t.status === 'RESOLVED' ? 'bg-emerald-100 text-swiggy-green' : 'bg-amber-100 text-amber-900'
+                }`}>
+                  {t.status}
+                </span>
+              </div>
+              <p className="mt-1 text-slate-700">{t.message}</p>
+              {t.status === 'RESOLVED' ? (
+                <div className="mt-2 font-bold text-emerald-700">
+                  ✓ {t.resolution_note}{t.refund_credited > 0 ? ` · Credited ₹${t.refund_credited}` : ''}
+                </div>
+              ) : (
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  <input
+                    value={ticketNoteById[t.id] ?? ''}
+                    onChange={(e) => setTicketNoteById((prev) => ({ ...prev, [t.id]: e.target.value }))}
+                    placeholder="Resolution note…"
+                    className="flex-1 min-w-[180px] rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+                  />
+                  <input
+                    type="number"
+                    min={0}
+                    max={2000}
+                    value={ticketRefundById[t.id] ?? '0'}
+                    onChange={(e) => setTicketRefundById((prev) => ({ ...prev, [t.id]: e.target.value }))}
+                    placeholder="Refund ₹"
+                    className="w-24 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+                  />
+                  <button
+                    type="button"
+                    disabled={busyId === t.id}
+                    onClick={() => void handleResolveTicket(t.id)}
+                    className="rounded-lg bg-swiggy-green px-3.5 py-1.5 text-[11px] font-extrabold text-white hover:bg-emerald-700 disabled:opacity-60"
+                  >
+                    Resolve &amp; Credit
+                  </button>
+                </div>
+              )}
+            </div>
+          ))}
+          {!tickets.length && <p className="text-xs text-slate-400">No support tickets raised yet.</p>}
         </div>
       </section>
 
