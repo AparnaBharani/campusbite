@@ -35,6 +35,12 @@ DEFAULT_MENU = [
     {"id": 16, "name": "Filter Coffee", "canteen": "MBA Canteen", "price": 20, "category": "Drinks", "vegetarian": True, "rating": 4.8, "available": True, "prep_minutes": 2},
     {"id": 17, "name": "Veg Biryani", "canteen": "MBA Canteen", "price": 95, "category": "Meals", "vegetarian": True, "rating": 4.5, "available": True, "prep_minutes": 8},
     {"id": 18, "name": "Chole Bhature", "canteen": "Main Canteen", "price": 80, "category": "Meals", "vegetarian": True, "rating": 4.6, "available": True, "prep_minutes": 6},
+    {"id": 19, "name": "Chicken Biryani", "canteen": "Main Canteen", "price": 120, "category": "Meals", "vegetarian": False, "rating": 4.7, "available": True, "prep_minutes": 9},
+    {"id": 20, "name": "Egg Fried Rice", "canteen": "Main Canteen", "price": 85, "category": "Meals", "vegetarian": False, "rating": 4.4, "available": True, "prep_minutes": 6},
+    {"id": 21, "name": "Chicken Roll", "canteen": "IT Canteen", "price": 85, "category": "Rolls", "vegetarian": False, "rating": 4.6, "available": True, "prep_minutes": 6},
+    {"id": 22, "name": "Egg Puff", "canteen": "IT Canteen", "price": 30, "category": "Snacks", "vegetarian": False, "rating": 4.5, "available": True, "prep_minutes": 3},
+    {"id": 23, "name": "Chicken Sandwich", "canteen": "MBA Canteen", "price": 75, "category": "Snacks", "vegetarian": False, "rating": 4.6, "available": True, "prep_minutes": 5},
+    {"id": 24, "name": "Pepper Chicken Noodles", "canteen": "MBA Canteen", "price": 110, "category": "Meals", "vegetarian": False, "rating": 4.5, "available": True, "prep_minutes": 8},
 ]
 
 DEFAULT_RIDERS = [

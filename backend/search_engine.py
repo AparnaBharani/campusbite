@@ -25,6 +25,11 @@ DISH_PROFILES: dict[str, str] = {
     "filter coffee": "Traditional South Indian brewed milk coffee. Aromatic hot morning or evening beverage.",
     "veg biryani": "Fragrant basmati rice cooked with mixed vegetables and aromatic Indian spices. Hearty lunch or dinner meal.",
     "chole bhature": "Spiced chickpea curry served with fluffy fried Indian bread. Rich filling North Indian meal.",
+    "chicken biryani": "Fragrant basmati rice layered with spiced tender chicken and herbs. Signature hearty non-vegetarian meal.",
+    "egg fried rice": "Wok-tossed Indo-Chinese rice with scrambled egg, spring onion, and soy spices. Quick non-vegetarian meal.",
+    "egg puff": "Crispy bakery puff pastry stuffed with spiced masala boiled egg. Popular campus tea-time non-veg snack.",
+    "chicken sandwich": "Grilled sandwich packed with seasoned shredded chicken and herbs. Protein-rich non-vegetarian snack.",
+    "pepper chicken noodles": "Stir-fried Hakka noodles tossed with crushed black pepper chicken and veggies. Spicy non-veg meal.",
 }
 
 SYNONYM_EXPANSIONS: dict[str, str] = {

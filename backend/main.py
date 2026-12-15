@@ -514,8 +514,16 @@ async def _invalidate_catalog_caches() -> None:
 
 
 @app.get("/api/menu")
-async def get_menu(canteen: str | None = None) -> list[dict[str, Any]]:
-    cache_key = f"menu:all"
+async def get_menu(
+    canteen: str | None = None,
+    vegetarian: bool | None = None,
+    category: str | None = None,
+    max_price: int | None = None,
+    min_rating: float | None = None,
+    max_prep: int | None = None,
+    sort_by: str | None = None,
+) -> list[dict[str, Any]]:
+    cache_key = "menu:all"
     items: list[dict[str, Any]] | None = None
     if is_db_enabled():
         items = await cache_get(cache_key)
@@ -527,9 +535,25 @@ async def get_menu(canteen: str | None = None) -> list[dict[str, Any]]:
             MENU_PREP_MINUTES[int(row["id"])] = int(row.get("prep_minutes") or 5)
     else:
         items = list(menu)
-    if canteen:
-        return [item for item in items if item["canteen"] == canteen]
-    return items
+    filtered = [
+        item
+        for item in items
+        if (not canteen or item["canteen"] == canteen)
+        and (vegetarian is None or bool(item.get("vegetarian", True)) == vegetarian)
+        and (not category or category == "All" or item.get("category") == category)
+        and (max_price is None or int(item["price"]) <= max_price)
+        and (min_rating is None or float(item.get("rating", 4.5)) >= min_rating)
+        and (max_prep is None or int(item.get("prep_minutes", 5)) <= max_prep)
+    ]
+    if sort_by == "price_asc":
+        filtered.sort(key=lambda x: int(x["price"]))
+    elif sort_by == "price_desc":
+        filtered.sort(key=lambda x: int(x["price"]), reverse=True)
+    elif sort_by == "rating_desc":
+        filtered.sort(key=lambda x: float(x.get("rating", 0)), reverse=True)
+    elif sort_by == "prep_asc":
+        filtered.sort(key=lambda x: int(x.get("prep_minutes", 5)))
+    return filtered
 
 
 @app.get("/api/search")

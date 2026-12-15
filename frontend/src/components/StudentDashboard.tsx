@@ -32,6 +32,7 @@ import LazyCampus3DMap from './LazyCampus3DMap';
 import LocationModal, { groupDestinations } from './LocationModal';
 import OrderTrackerModal from './OrderTrackerModal';
 import { describeOrderTelemetry, VegBadge } from './SwiggyBrand';
+import SwiggyFiltersModal, { type SortOption, type SwiggyFilterState } from './SwiggyFiltersModal';
 import ToastStack, { type ToastItem } from './ToastStack';
 import UpiPaymentModal from './UpiPaymentModal';
 
@@ -89,10 +90,20 @@ const paymentOptions = [
   { id: 'UPI ID', label: 'UPI ID', tab: 'vpa' as const },
 ];
 
+const DEFAULT_SWIGGY_FILTERS: SwiggyFilterState = {
+  diet: 'all',
+  sortBy: 'relevance',
+  minRating: 0,
+  maxPrep: 0,
+  priceBucket: 'all',
+  bestsellerOnly: false,
+};
+
 export default function StudentDashboard({ session, orders, campus, live, onRefresh }: Props) {
   const [canteens, setCanteens] = useState<string[]>(fallbackCanteens);
   const [destinations, setDestinations] = useState<string[]>(fallbackDestinations);
   const [locationModalOpen, setLocationModalOpen] = useState(false);
+  const [filtersModalOpen, setFiltersModalOpen] = useState(false);
   const [menu, setMenu] = useState<MenuItem[]>([]);
   const [menuLoading, setMenuLoading] = useState(true);
   const [recommendations, setRecommendations] = useState<RecommendationItem[]>([]);
@@ -103,10 +114,7 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
   const [remoteSearch, setRemoteSearch] = useState<SearchDishResult[] | null>(null);
   const [searchingRemote, setSearchingRemote] = useState(false);
   const [categoryFilter, setCategoryFilter] = useState('All');
-  const [vegOnly, setVegOnly] = useState(false);
-  const [fastPrepOnly, setFastPrepOnly] = useState(false);
-  const [topRatedOnly, setTopRatedOnly] = useState(false);
-  const [sortLowHigh, setSortLowHigh] = useState(false);
+  const [filters, setFilters] = useState<SwiggyFilterState>(DEFAULT_SWIGGY_FILTERS);
   const [cart, setCart] = useState<Record<number, number>>({});
   const [trackerId, setTrackerId] = useState<string | null>(null);
   const [error, setError] = useState('');
@@ -210,6 +218,36 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
     return map;
   }, [canteens, menu]);
 
+  function matchesSwiggyFilters(item: MenuItem): boolean {
+    if (filters.diet === 'veg' && !item.vegetarian) return false;
+    if (filters.diet === 'nonveg' && item.vegetarian) return false;
+    if (filters.minRating > 0 && item.rating < filters.minRating) return false;
+    if (filters.maxPrep > 0 && (item.prep_minutes ?? 5) > filters.maxPrep) return false;
+    if (filters.priceBucket === 'under_60' && item.price >= 60) return false;
+    if (filters.priceBucket === '60_100' && (item.price < 60 || item.price > 100)) return false;
+    if (filters.priceBucket === 'above_90' && item.price <= 90) return false;
+    if (filters.bestsellerOnly && item.rating < 4.6) return false;
+    return true;
+  }
+
+  const activeFilterCount = useMemo(() => {
+    let n = 0;
+    if (filters.diet !== 'all') n += 1;
+    if (filters.sortBy !== 'relevance') n += 1;
+    if (filters.minRating > 0) n += 1;
+    if (filters.maxPrep > 0) n += 1;
+    if (filters.priceBucket !== 'all') n += 1;
+    if (filters.bestsellerOnly) n += 1;
+    if (categoryFilter !== 'All') n += 1;
+    return n;
+  }, [filters, categoryFilter]);
+
+  const clearAllFilters = () => {
+    setCategoryFilter('All');
+    setFilters(DEFAULT_SWIGGY_FILTERS);
+    setSearchQuery('');
+  };
+
   const items = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const list = menu.filter((item) => {
@@ -217,14 +255,89 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
       if (q && !item.name.toLowerCase().includes(q) && !item.category.toLowerCase().includes(q)) return false;
       if (categoryFilter === 'Quick' && (item.prep_minutes ?? 5) > 3) return false;
       if (categoryFilter !== 'All' && categoryFilter !== 'Quick' && item.category !== categoryFilter) return false;
-      if (vegOnly && !item.vegetarian) return false;
-      if (fastPrepOnly && (item.prep_minutes ?? 5) > 4) return false;
-      if (topRatedOnly && item.rating < 4.5) return false;
-      return true;
+      return matchesSwiggyFilters(item);
     });
-    if (sortLowHigh) return [...list].sort((a, b) => a.price - b.price);
-    return list;
-  }, [menu, canteen, searchQuery, categoryFilter, vegOnly, fastPrepOnly, topRatedOnly, sortLowHigh]);
+    const sorted = [...list];
+    if (filters.sortBy === 'price_asc') sorted.sort((a, b) => a.price - b.price);
+    else if (filters.sortBy === 'price_desc') sorted.sort((a, b) => b.price - a.price);
+    else if (filters.sortBy === 'rating_desc') sorted.sort((a, b) => b.rating - a.rating);
+    else if (filters.sortBy === 'prep_asc') sorted.sort((a, b) => (a.prep_minutes ?? 5) - (b.prep_minutes ?? 5));
+    return sorted;
+  }, [menu, canteen, searchQuery, categoryFilter, filters]);
+
+  const filteredSearchResults = useMemo(
+    () => (remoteSearch ? remoteSearch.filter((item) => matchesSwiggyFilters(item)) : null),
+    [remoteSearch, filters],
+  );
+
+  const visibleRecommendations = useMemo(() => {
+    if (filters.diet === 'veg') return recommendations.filter((item) => item.vegetarian);
+    if (filters.diet === 'nonveg') return recommendations.filter((item) => !item.vegetarian);
+    return recommendations;
+  }, [recommendations, filters.diet]);
+
+  const toggleVegSlide = () =>
+    setFilters((prev) => ({ ...prev, diet: prev.diet === 'veg' ? 'all' : 'veg' }));
+  const toggleNonVegSlide = () =>
+    setFilters((prev) => ({ ...prev, diet: prev.diet === 'nonveg' ? 'all' : 'nonveg' }));
+
+  const vegSlidebar = (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={filters.diet === 'veg'}
+      onClick={toggleVegSlide}
+      className={`inline-flex items-center gap-2 rounded-full border px-3 py-1.5 text-xs font-extrabold transition ${
+        filters.diet === 'veg'
+          ? 'border-[#1ba672] bg-emerald-50 text-[#1ba672] shadow-sm'
+          : 'border-slate-200 bg-white text-swiggy-charcoal hover:bg-slate-50'
+      }`}
+    >
+      <VegBadge vegetarian={true} />
+      <span>Veg</span>
+      <span
+        aria-hidden="true"
+        className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors ${
+          filters.diet === 'veg' ? 'bg-[#1ba672]' : 'bg-slate-200'
+        }`}
+      >
+        <span
+          className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
+            filters.diet === 'veg' ? 'translate-x-4' : 'translate-x-1'
+          }`}
+        />
+      </span>
+    </button>
+  );
+
+  const nonVegSlidebar = (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={filters.diet === 'nonveg'}
+      onClick={toggleNonVegSlide}
+      className={`inline-flex items-center gap-2 rounded-full border px-3 py-1.5 text-xs font-extrabold transition ${
+        filters.diet === 'nonveg'
+          ? 'border-[#e43b4f] bg-rose-50 text-[#e43b4f] shadow-sm'
+          : 'border-slate-200 bg-white text-swiggy-charcoal hover:bg-slate-50'
+      }`}
+    >
+      <VegBadge vegetarian={false} />
+      <span>Non-Veg</span>
+      <span
+        aria-hidden="true"
+        className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors ${
+          filters.diet === 'nonveg' ? 'bg-[#e43b4f]' : 'bg-slate-200'
+        }`}
+      >
+        <span
+          className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
+            filters.diet === 'nonveg' ? 'translate-x-4' : 'translate-x-1'
+          }`}
+        />
+      </span>
+    </button>
+  );
 
   const groupedDestinations = useMemo(() => groupDestinations(destinations), [destinations]);
   const activeOrder = useMemo(() => orders.find((order) => order.status !== 'DELIVERED' && order.status !== 'CANCELLED') ?? null, [orders]);
@@ -407,7 +520,7 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
                 <h2 className="font-display text-lg font-extrabold text-swiggy-ink">
                   {searchingRemote
                     ? `Searching for “${searchQuery.trim()}”…`
-                    : `${remoteSearch?.length ?? 0} matching dishes across campus`}
+                    : `${filteredSearchResults?.length ?? 0} matching dishes across campus`}
                 </h2>
               </div>
               <button
@@ -425,9 +538,9 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
                   <div key={idx} className="h-24 animate-pulse rounded-2xl bg-slate-100" />
                 ))}
               </div>
-            ) : remoteSearch && remoteSearch.length > 0 ? (
+            ) : filteredSearchResults && filteredSearchResults.length > 0 ? (
               <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                {remoteSearch.slice(0, 6).map((item) => (
+                {filteredSearchResults.slice(0, 6).map((item) => (
                   <article key={item.id} className="flex items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-slate-50/50 p-3.5">
                     <div className="flex min-w-0 items-center gap-3">
                       <FoodArtwork name={item.name} category={item.category} className="h-16 w-16 shrink-0" />
@@ -472,7 +585,10 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
                 Picked for this hour
               </h2>
             </div>
-            <span className="text-xs font-semibold text-swiggy-slate">Cached per hour · personalized to your past orders</span>
+            <div className="flex flex-wrap items-center gap-2">
+              {vegSlidebar}
+              {nonVegSlidebar}
+            </div>
           </div>
 
           {recsLoading ? (
@@ -481,9 +597,9 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
                 <div key={idx} className="h-36 animate-pulse rounded-2xl bg-slate-200/70" />
               ))}
             </div>
-          ) : (
+          ) : visibleRecommendations.length > 0 ? (
             <div className="no-scrollbar mt-4 flex gap-3.5 overflow-x-auto pb-1">
-              {recommendations.map((rec) => (
+              {visibleRecommendations.map((rec) => (
                 <div
                   key={rec.id}
                   className="flex w-52 shrink-0 flex-col justify-between rounded-2xl border border-slate-200/80 bg-white p-3.5 shadow-card transition hover:-translate-y-0.5 hover:shadow-lift"
@@ -511,6 +627,10 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
                   </div>
                 </div>
               ))}
+            </div>
+          ) : (
+            <div className="mt-4 rounded-2xl border border-dashed border-slate-200 bg-white p-5 text-xs font-semibold text-swiggy-slate">
+              No {filters.diet === 'nonveg' ? 'Non-Veg' : 'Veg'} forecast picks matched right now — browse all dishes below.
             </div>
           )}
         </section>
@@ -664,58 +784,94 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
               </select>
             </div>
 
-            {/* Swiggy Filter Chips */}
+            {/* Swiggy Veg / Non-Veg Slidebars + Complete Filter Bar */}
             <div className="mt-4 flex flex-wrap items-center gap-2">
+              {vegSlidebar}
+              {nonVegSlidebar}
+
               <button
                 type="button"
-                onClick={() => setVegOnly((v) => !v)}
-                className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-bold transition ${
-                  vegOnly ? 'border-swiggy-green bg-emerald-50 text-swiggy-green' : 'border-slate-200 bg-white text-swiggy-charcoal hover:bg-slate-50'
+                onClick={() => setFiltersModalOpen(true)}
+                className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-extrabold transition ${
+                  activeFilterCount > 0
+                    ? 'border-swiggy-orange bg-orange-50 text-swiggy-orange'
+                    : 'border-slate-200 bg-white text-swiggy-charcoal hover:bg-slate-50'
                 }`}
               >
-                <span className="h-2 w-2 rounded-full bg-swiggy-green" /> Pure Veg
+                <span>Filters</span>
+                {activeFilterCount > 0 && (
+                  <span className="grid h-4 w-4 place-items-center rounded-full bg-swiggy-orange text-[10px] text-white">
+                    {activeFilterCount}
+                  </span>
+                )}
               </button>
+
+              <select
+                aria-label="Sort dishes"
+                value={filters.sortBy}
+                onChange={(e) => setFilters((prev) => ({ ...prev, sortBy: e.target.value as SortOption }))}
+                className="rounded-full border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-bold text-swiggy-charcoal outline-none focus:border-swiggy-orange"
+              >
+                <option value="relevance">Sort By: Relevance</option>
+                <option value="rating_desc">Rating: High to Low</option>
+                <option value="prep_asc">Delivery Speed: Fastest</option>
+                <option value="price_asc">Cost: Low to High</option>
+                <option value="price_desc">Cost: High to Low</option>
+              </select>
+
               <button
                 type="button"
-                onClick={() => setFastPrepOnly((v) => !v)}
+                onClick={() => setFilters((prev) => ({ ...prev, maxPrep: prev.maxPrep === 5 ? 0 : 5 }))}
                 className={`rounded-full border px-3.5 py-1.5 text-xs font-bold transition ${
-                  fastPrepOnly ? 'border-swiggy-orange bg-orange-50 text-swiggy-orange' : 'border-slate-200 bg-white text-swiggy-charcoal hover:bg-slate-50'
+                  filters.maxPrep === 5 ? 'border-swiggy-orange bg-orange-50 text-swiggy-orange' : 'border-slate-200 bg-white text-swiggy-charcoal hover:bg-slate-50'
                 }`}
               >
-                Fast Prep (≤4m)
+                Fast Prep (≤ 5m)
               </button>
+
               <button
                 type="button"
-                onClick={() => setTopRatedOnly((v) => !v)}
+                onClick={() => setFilters((prev) => ({ ...prev, minRating: prev.minRating === 4.5 ? 0 : 4.5 }))}
                 className={`rounded-full border px-3.5 py-1.5 text-xs font-bold transition ${
-                  topRatedOnly ? 'border-swiggy-orange bg-orange-50 text-swiggy-orange' : 'border-slate-200 bg-white text-swiggy-charcoal hover:bg-slate-50'
+                  filters.minRating === 4.5 ? 'border-swiggy-orange bg-orange-50 text-swiggy-orange' : 'border-slate-200 bg-white text-swiggy-charcoal hover:bg-slate-50'
                 }`}
               >
                 Ratings 4.5+
               </button>
+
               <button
                 type="button"
-                onClick={() => setSortLowHigh((v) => !v)}
+                onClick={() =>
+                  setFilters((prev) => ({ ...prev, priceBucket: prev.priceBucket === 'under_60' ? 'all' : 'under_60' }))
+                }
                 className={`rounded-full border px-3.5 py-1.5 text-xs font-bold transition ${
-                  sortLowHigh ? 'border-swiggy-orange bg-orange-50 text-swiggy-orange' : 'border-slate-200 bg-white text-swiggy-charcoal hover:bg-slate-50'
+                  filters.priceBucket === 'under_60'
+                    ? 'border-swiggy-orange bg-orange-50 text-swiggy-orange'
+                    : 'border-slate-200 bg-white text-swiggy-charcoal hover:bg-slate-50'
                 }`}
               >
-                Cost: Low to High
+                Less than ₹60
               </button>
-              {(categoryFilter !== 'All' || vegOnly || fastPrepOnly || topRatedOnly || sortLowHigh || searchQuery) && (
+
+              <button
+                type="button"
+                onClick={() => setFilters((prev) => ({ ...prev, bestsellerOnly: !prev.bestsellerOnly }))}
+                className={`rounded-full border px-3.5 py-1.5 text-xs font-bold transition ${
+                  filters.bestsellerOnly
+                    ? 'border-swiggy-orange bg-orange-50 text-swiggy-orange'
+                    : 'border-slate-200 bg-white text-swiggy-charcoal hover:bg-slate-50'
+                }`}
+              >
+                ★ Bestsellers
+              </button>
+
+              {(activeFilterCount > 0 || searchQuery) && (
                 <button
                   type="button"
-                  onClick={() => {
-                    setCategoryFilter('All');
-                    setVegOnly(false);
-                    setFastPrepOnly(false);
-                    setTopRatedOnly(false);
-                    setSortLowHigh(false);
-                    setSearchQuery('');
-                  }}
+                  onClick={clearAllFilters}
                   className="rounded-full px-3 py-1.5 text-xs font-extrabold text-swiggy-orange hover:underline"
                 >
-                  Reset filters
+                  Clear Filters
                 </button>
               )}
             </div>
@@ -1048,6 +1204,15 @@ export default function StudentDashboard({ session, orders, campus, live, onRefr
         selected={destination}
         onSelect={setDestination}
         onClose={() => setLocationModalOpen(false)}
+      />
+
+      <SwiggyFiltersModal
+        open={filtersModalOpen}
+        value={filters}
+        onChange={setFilters}
+        onClearAll={clearAllFilters}
+        onClose={() => setFiltersModalOpen(false)}
+        resultCount={items.length}
       />
 
       {trackerOrder && (
