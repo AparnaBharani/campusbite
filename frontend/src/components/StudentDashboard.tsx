@@ -10,10 +10,12 @@ import {
   getOffers,
   getProfileSummary,
   getRecommendations,
+  listReviewsApi,
   payOrderCod,
   previewCouponBill,
   saveAddressApi,
   searchDishes,
+  submitOrderReview,
   submitOrderUtr,
   toggleCampusOne,
   topupWallet,
@@ -32,6 +34,7 @@ import type {
   LiveSnapshot,
   MenuItem,
   Order,
+  OrderReview,
   PaymentOrderSession,
   ProfileSummary,
   RecommendationItem,
@@ -146,6 +149,11 @@ export default function StudentDashboard({ session, orders, campus, live, navSig
   const [recsLoading, setRecsLoading] = useState(true);
   const [coupons, setCoupons] = useState<Coupon[]>([]);
   const [profile, setProfile] = useState<ProfileSummary | null>(null);
+  const [reviewsByOrderId, setReviewsByOrderId] = useState<Record<string, OrderReview>>({});
+  const [quickFoodRating, setQuickFoodRating] = useState(5);
+  const [quickRiderRating, setQuickRiderRating] = useState(5);
+  const [quickComment, setQuickComment] = useState('');
+  const [quickSubmitting, setQuickSubmitting] = useState(false);
 
   const [canteen, setCanteen] = useState(fallbackCanteens[0]);
   const [destination, setDestination] = useState(fallbackDestinations[0]);
@@ -204,6 +212,34 @@ export default function StudentDashboard({ session, orders, campus, live, navSig
     }
   }, [session.token]);
 
+  const refreshRecommendations = useCallback(async () => {
+    setRecsLoading(true);
+    try {
+      const res = await getRecommendations(session.token);
+      setRecommendations(res.items ?? []);
+    } catch {
+      // Keep previous recommendations on transient errors.
+    } finally {
+      setRecsLoading(false);
+    }
+  }, [session.token]);
+
+  const refreshReviews = useCallback(async () => {
+    try {
+      const list = await listReviewsApi(session.token);
+      const map: Record<string, OrderReview> = {};
+      for (const r of list) map[r.order_id] = r;
+      setReviewsByOrderId(map);
+    } catch {
+      // Ignore transient review fetch failures.
+    }
+  }, [session.token]);
+
+  const deliveredCount = useMemo(
+    () => orders.filter((o) => o.status === 'DELIVERED').length,
+    [orders],
+  );
+
   useEffect(() => {
     setMenuLoading(true);
     getMenu()
@@ -213,14 +249,11 @@ export default function StudentDashboard({ session, orders, campus, live, navSig
   }, []);
 
   useEffect(() => {
-    setRecsLoading(true);
-    getRecommendations(session.token)
-      .then((res) => setRecommendations(res.items ?? []))
-      .catch(() => {})
-      .finally(() => setRecsLoading(false));
+    void refreshRecommendations();
+    void refreshReviews();
     getCoupons(session.token).then(setCoupons).catch(() => {});
     void refreshProfile();
-  }, [session.token, refreshProfile]);
+  }, [session.token, deliveredCount, refreshProfile, refreshRecommendations, refreshReviews]);
 
   useEffect(() => {
     getCampusLocations()
@@ -471,6 +504,47 @@ export default function StudentDashboard({ session, orders, campus, live, navSig
     if (filters.diet === 'nonveg') return recommendations.filter((item) => !item.vegetarian);
     return recommendations;
   }, [recommendations, filters.diet]);
+
+  const unreviewedDeliveredOrders = useMemo(
+    () =>
+      orders.filter(
+        (o) => o.status === 'DELIVERED' && !o.review && !reviewsByOrderId[o.id],
+      ),
+    [orders, reviewsByOrderId],
+  );
+  const pendingReviewOrder = unreviewedDeliveredOrders[0] ?? null;
+  const hasPersonalizedRecs = useMemo(
+    () => recommendations.some((r) => Boolean(r.personalized)),
+    [recommendations],
+  );
+
+  async function submitQuickReview(order: Order) {
+    setQuickSubmitting(true);
+    try {
+      const saved = await submitOrderReview(order.id, session.token, {
+        food_rating: quickFoodRating,
+        rider_rating: quickRiderRating,
+        tags: [quickFoodRating >= 4 ? 'Hot & Fresh' : 'Needs Improvement'],
+        comment: quickComment.trim(),
+      });
+      setReviewsByOrderId((prev) => ({ ...prev, [order.id]: saved }));
+      setQuickComment('');
+      setToasts((t) => [
+        {
+          id: `rev-${order.id}-${Date.now()}`,
+          title: `Thanks for rating #${order.id}!`,
+          message: 'Your main-page recommendations have been updated.',
+          tone: 'success',
+        },
+        ...t.slice(0, 3),
+      ]);
+      await Promise.all([refreshRecommendations(), onRefresh()]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not submit review');
+    } finally {
+      setQuickSubmitting(false);
+    }
+  }
 
   const toggleVegSlide = () =>
     setFilters((prev) => ({ ...prev, diet: prev.diet === 'veg' ? 'all' : 'veg' }));
@@ -999,14 +1073,98 @@ export default function StudentDashboard({ session, orders, campus, live, navSig
           </section>
         )}
 
-        {/* Picked for This Hour */}
+        {/* Swiggy Post-Delivery Review Prompt */}
+        {pendingReviewOrder && (
+          <section className="mt-6 rounded-2xl border border-emerald-200 bg-gradient-to-r from-emerald-50 via-white to-orange-50/60 p-5 shadow-card">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div>
+                <div className="inline-flex items-center gap-1.5 rounded-full bg-emerald-100 px-2.5 py-0.5 text-[10px] font-extrabold uppercase tracking-wider text-swiggy-green">
+                  ★ Rate Your Recent Delivery · #{pendingReviewOrder.id}
+                </div>
+                <h2 className="mt-2 font-display text-lg font-extrabold text-swiggy-ink">
+                  How was {pendingReviewOrder.items.map((i) => i.name).slice(0, 2).join(', ')} from {pendingReviewOrder.canteen}?
+                </h2>
+                <p className="mt-0.5 text-xs text-swiggy-slate">
+                  Delivered to {pendingReviewOrder.destination} by {pendingReviewOrder.rider_name ?? 'Campus Rider'}. Your rating tunes &ldquo;Recommended for you&rdquo; below.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTrackerId(pendingReviewOrder.id)}
+                className="rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-extrabold text-swiggy-ink hover:border-swiggy-orange"
+              >
+                Full Order Details →
+              </button>
+            </div>
+            <div className="mt-4 flex flex-wrap items-center gap-4">
+              <div>
+                <div className="text-[10px] font-extrabold uppercase tracking-wider text-swiggy-slate">Food Rating</div>
+                <div className="mt-1 flex gap-1">
+                  {[1, 2, 3, 4, 5].map((star) => (
+                    <button
+                      key={`f-${star}`}
+                      type="button"
+                      onClick={() => setQuickFoodRating(star)}
+                      className={`rounded-lg px-2.5 py-1 text-xs font-extrabold transition ${
+                        star <= quickFoodRating ? 'bg-swiggy-orange text-white shadow-sm' : 'border border-slate-200 bg-white text-slate-400'
+                      }`}
+                    >
+                      {star}★
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] font-extrabold uppercase tracking-wider text-swiggy-slate">Delivery Partner</div>
+                <div className="mt-1 flex gap-1">
+                  {[1, 2, 3, 4, 5].map((star) => (
+                    <button
+                      key={`r-${star}`}
+                      type="button"
+                      onClick={() => setQuickRiderRating(star)}
+                      className={`rounded-lg px-2.5 py-1 text-xs font-extrabold transition ${
+                        star <= quickRiderRating ? 'bg-swiggy-green text-white shadow-sm' : 'border border-slate-200 bg-white text-slate-400'
+                      }`}
+                    >
+                      {star}★
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="flex min-w-[240px] flex-1 gap-2 self-end">
+                <input
+                  value={quickComment}
+                  onChange={(e) => setQuickComment(e.target.value)}
+                  placeholder="Quick feedback on food or delivery…"
+                  className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-swiggy-ink outline-none focus:border-swiggy-orange"
+                />
+                <button
+                  type="button"
+                  disabled={quickSubmitting}
+                  onClick={() => void submitQuickReview(pendingReviewOrder)}
+                  className="shrink-0 rounded-xl bg-swiggy-green px-4 py-2 text-xs font-extrabold text-white shadow-sm hover:bg-[#158a5e] disabled:opacity-50"
+                >
+                  {quickSubmitting ? 'Saving…' : 'Submit Review'}
+                </button>
+              </div>
+            </div>
+          </section>
+        )}
+
+        {/* Picked for This Hour / Personalized from Past Deliveries & Reviews */}
         <section className="mt-7 border-b border-slate-200/80 pb-7">
           <div className="flex flex-wrap items-end justify-between gap-2">
             <div>
-              <div className="text-[10px] font-extrabold uppercase tracking-[.16em] text-swiggy-orange">28-day IST mealtime forecast</div>
-              <h2 className="font-display text-xl font-extrabold tracking-tight text-swiggy-ink sm:text-2xl">Picked for this hour</h2>
+              <div className="text-[10px] font-extrabold uppercase tracking-[.16em] text-swiggy-orange">
+                {hasPersonalizedRecs ? 'Personalized from your deliveries & reviews' : '28-day IST mealtime forecast'}
+              </div>
+              <h2 className="font-display text-xl font-extrabold tracking-tight text-swiggy-ink sm:text-2xl">
+                {hasPersonalizedRecs ? 'Recommended for you' : 'Picked for this hour'}
+              </h2>
             </div>
-            <span className="text-xs font-semibold text-swiggy-slate">Cached per hour · personalized to your orders</span>
+            <span className="text-xs font-semibold text-swiggy-slate">
+              {hasPersonalizedRecs ? 'Based on your past ★ ratings & deliveries' : 'Cached per hour · personalizes as you order & rate'}
+            </span>
             <div className="flex flex-wrap items-center gap-2">
               {vegSlidebar}
               {nonVegSlidebar}
@@ -1021,12 +1179,16 @@ export default function StudentDashboard({ session, orders, campus, live, navSig
               {visibleRecommendations.map((rec) => (
                 <div
                   key={rec.id}
-                  className="flex w-52 shrink-0 flex-col justify-between rounded-2xl border border-slate-200/80 bg-white p-3.5 shadow-card transition hover:-translate-y-0.5 hover:shadow-lift"
+                  className={`flex w-52 shrink-0 flex-col justify-between rounded-2xl border bg-white p-3.5 shadow-card transition hover:-translate-y-0.5 hover:shadow-lift ${
+                    rec.personalized ? 'border-orange-200 ring-1 ring-orange-100' : 'border-slate-200/80'
+                  }`}
                 >
                   <div>
                     <div className="flex items-center justify-between gap-1">
-                      <span className="rounded-full bg-orange-50 px-2 py-0.5 text-[9px] font-extrabold uppercase text-swiggy-orange">
-                        ↗ {rec.confidence} · {rec.predicted_demand}
+                      <span className={`truncate rounded-full px-2 py-0.5 text-[9px] font-extrabold ${
+                        rec.personalized ? 'bg-emerald-50 text-swiggy-green' : 'bg-orange-50 uppercase text-swiggy-orange'
+                      }`} title={rec.reason ?? ''}>
+                        {rec.personalized ? `★ ${rec.reason}` : `↗ ${rec.confidence} · ${rec.predicted_demand}`}
                       </span>
                       <VegBadge vegetarian={rec.vegetarian} />
                     </div>
@@ -1505,6 +1667,17 @@ export default function StudentDashboard({ session, orders, campus, live, navSig
                           ↻ Reorder
                         </button>
                       )}
+                      {order.status === 'DELIVERED' && (
+                        (order.review || reviewsByOrderId[order.id]) ? (
+                          <span className="rounded-lg bg-amber-50 px-2.5 py-1 text-[10px] font-extrabold text-amber-800 border border-amber-200">
+                            ★ {(order.review ?? reviewsByOrderId[order.id]).food_rating} Rated
+                          </span>
+                        ) : (
+                          <button type="button" onClick={() => setTrackerId(order.id)} className="rounded-lg bg-orange-50 px-2.5 py-1 text-[10px] font-extrabold text-swiggy-orange border border-orange-200 hover:bg-orange-100">
+                            ★ Rate Delivery
+                          </button>
+                        )
+                      )}
                     </div>
                   </div>
                 ))}
@@ -1659,6 +1832,9 @@ export default function StudentDashboard({ session, orders, campus, live, navSig
             setSupportModalOpen(true);
           }}
           onReorder={reorderPastOrder}
+          onReviewSubmitted={() => {
+            void Promise.all([refreshRecommendations(), refreshReviews()]);
+          }}
         />
       )}
 

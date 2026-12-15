@@ -214,8 +214,20 @@ export interface CartLine {
 }
 export interface SearchDishResult extends MenuItem { search_score: number; matched_by: 'exact-name' | 'semantic-hybrid'; intent_match?: string }
 export interface SearchResponse { query: string; mode: string; items: SearchDishResult[] }
-export interface RecommendationItem extends MenuItem { predicted_demand: number; confidence: 'high' | 'medium' | 'early' }
-export interface RecommendationsResponse { generated_at: string; model: string; items: RecommendationItem[] }
+export interface RecommendationItem extends MenuItem {
+  predicted_demand: number;
+  confidence: 'high' | 'medium' | 'early';
+  personalized?: boolean;
+  reason?: string;
+  past_rating?: number | null;
+  past_orders_count?: number;
+}
+export interface RecommendationsResponse {
+  generated_at: string;
+  model: string;
+  signals_used?: { delivered_orders: number; reviews: number };
+  items: RecommendationItem[];
+}
 export type CampusGeoJSON = GeoJSON.FeatureCollection<GeoJSON.Geometry, Record<string, unknown>>;
 export interface CampusMapData { center: [number, number]; roads: GeoJSON.FeatureCollection; buildings: GeoJSON.FeatureCollection; canteens: Record<string, [number, number]>; destinations: Record<string, [number, number]> }
 export interface CampusRoute { coordinates: [number, number][]; distance_m: number; eta_min: number }

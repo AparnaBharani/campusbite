@@ -412,11 +412,25 @@ def db_fetch_visible_orders(account: Account) -> list[dict[str, Any]]:
             "SELECT order_id, item_id, name, quantity, unit_price, vegetarian, variant_label, addons_json FROM order_items WHERE order_id = ANY(%s)",
             (order_ids,),
         ).fetchall()
+        review_rows = conn.execute(
+            "SELECT order_id, student, canteen, rider_id, food_rating, rider_rating, tags, comment, created_at FROM order_reviews WHERE order_id = ANY(%s)",
+            (order_ids,),
+        ).fetchall()
 
     items_by_order: dict[str, list[dict[str, Any]]] = {}
     for item in item_rows:
         items_by_order.setdefault(item["order_id"], []).append(_serialize_order_item(item))
-    return [_serialize_order_row(row, items_by_order.get(row["id"], [])) for row in order_rows]
+    reviews_by_order: dict[str, dict[str, Any]] = {
+        r["order_id"]: {**dict(r), "created_at": r["created_at"].isoformat()}
+        for r in review_rows
+    }
+    serialized = []
+    for row in order_rows:
+        entry = _serialize_order_row(row, items_by_order.get(row["id"], []))
+        if row["id"] in reviews_by_order:
+            entry["review"] = reviews_by_order[row["id"]]
+        serialized.append(entry)
+    return serialized
 
 
 def db_fetch_order(order_id: str) -> dict[str, Any] | None:
@@ -430,7 +444,14 @@ def db_fetch_order(order_id: str) -> dict[str, Any] | None:
             "SELECT item_id, name, quantity, unit_price, vegetarian, variant_label, addons_json FROM order_items WHERE order_id = %s",
             (order_id,),
         ).fetchall()
-    return _serialize_order_row(row, [_serialize_order_item(i) for i in items])
+        rev = conn.execute(
+            "SELECT order_id, student, canteen, rider_id, food_rating, rider_rating, tags, comment, created_at FROM order_reviews WHERE order_id = %s LIMIT 1",
+            (order_id,),
+        ).fetchone()
+    entry = _serialize_order_row(row, [_serialize_order_item(i) for i in items])
+    if rev:
+        entry["review"] = {**dict(rev), "created_at": rev["created_at"].isoformat()}
+    return entry
 
 
 def db_count_student_prior_orders(student: str) -> int:
@@ -757,6 +778,100 @@ def store_save_review(order: dict[str, Any], *, food_rating: int, rider_rating: 
             conn.rollback()
             raise HTTPException(409, "You have already rated this order") from exc
     return {**dict(row), "created_at": row["created_at"].isoformat()}
+
+
+def store_get_order_review(order_id: str) -> dict[str, Any] | None:
+    if not is_db_enabled():
+        rev = _MEM_REVIEWS.get(order_id)
+        return dict(rev) if rev else None
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT order_id, student, canteen, rider_id, food_rating, rider_rating, tags, comment, created_at FROM order_reviews WHERE order_id = %s LIMIT 1",
+            (order_id,),
+        ).fetchone()
+    return {**dict(row), "created_at": row["created_at"].isoformat()} if row else None
+
+
+def store_student_delivery_signals(
+    student_credential: str,
+    *,
+    mem_orders: dict[str, dict[str, Any]] | None = None,
+    menu_list: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Collect past DELIVERED order item counts and post-delivery ratings for personalization."""
+    delivered_counts: dict[int, int] = {}
+    item_rating_sums: dict[int, list[int]] = {}
+    category_rating_sums: dict[str, list[int]] = {}
+    canteen_rating_sums: dict[str, list[int]] = {}
+    menu_cat_by_id = {int(m["id"]): str(m.get("category") or "") for m in (menu_list or [])}
+
+    if not is_db_enabled():
+        delivered_orders = [
+            o
+            for o in (mem_orders or {}).values()
+            if o.get("student") == student_credential and o.get("status") == OrderStatus.DELIVERED.value
+        ]
+        reviews_count = 0
+        for order in delivered_orders:
+            rev = _MEM_REVIEWS.get(order["id"])
+            if rev:
+                reviews_count += 1
+                canteen_rating_sums.setdefault(order["canteen"], []).append(int(rev["food_rating"]))
+            for item in order.get("items", []):
+                iid = int(item["item_id"])
+                delivered_counts[iid] = delivered_counts.get(iid, 0) + int(item.get("quantity") or 1)
+                if rev:
+                    score = int(rev["food_rating"])
+                    item_rating_sums.setdefault(iid, []).append(score)
+                    cat = menu_cat_by_id.get(iid)
+                    if cat:
+                        category_rating_sums.setdefault(cat, []).append(score)
+        return {
+            "delivered_counts": delivered_counts,
+            "item_ratings": {k: sum(v) / len(v) for k, v in item_rating_sums.items()},
+            "category_ratings": {k: sum(v) / len(v) for k, v in category_rating_sums.items()},
+            "canteen_ratings": {k: sum(v) / len(v) for k, v in canteen_rating_sums.items()},
+            "delivered_orders_count": len(delivered_orders),
+            "reviews_count": reviews_count,
+        }
+
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT o.id, o.canteen, oi.item_id, oi.quantity, r.food_rating
+            FROM orders o
+            JOIN order_items oi ON oi.order_id = o.id
+            LEFT JOIN order_reviews r ON r.order_id = o.id
+            WHERE o.student = %s
+              AND o.status = 'DELIVERED'
+              AND o.created_at >= now() - interval '180 days'
+            """,
+            (student_credential,),
+        ).fetchall()
+    seen_orders: set[str] = set()
+    reviewed_orders: set[str] = set()
+    for row in rows:
+        oid = str(row["id"])
+        seen_orders.add(oid)
+        iid = int(row["item_id"])
+        delivered_counts[iid] = delivered_counts.get(iid, 0) + int(row.get("quantity") or 1)
+        if row.get("food_rating") is not None:
+            score = int(row["food_rating"])
+            if oid not in reviewed_orders:
+                reviewed_orders.add(oid)
+                canteen_rating_sums.setdefault(str(row["canteen"]), []).append(score)
+            item_rating_sums.setdefault(iid, []).append(score)
+            cat = menu_cat_by_id.get(iid)
+            if cat:
+                category_rating_sums.setdefault(cat, []).append(score)
+    return {
+        "delivered_counts": delivered_counts,
+        "item_ratings": {k: sum(v) / len(v) for k, v in item_rating_sums.items()},
+        "category_ratings": {k: sum(v) / len(v) for k, v in category_rating_sums.items()},
+        "canteen_ratings": {k: sum(v) / len(v) for k, v in canteen_rating_sums.items()},
+        "delivered_orders_count": len(seen_orders),
+        "reviews_count": len(reviewed_orders),
+    }
 
 
 def store_list_reviews(*, canteen: str | None = None, rider_id: str | None = None, student: str | None = None) -> list[dict[str, Any]]:

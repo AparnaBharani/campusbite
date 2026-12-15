@@ -95,3 +95,90 @@ def fallback_memory_history(menu: list[dict[str, Any]], now: datetime | None = N
                     qty = 1 + ((item_id * 7 + bucket_dt.weekday()) % 4)
                     history.append({"menu_item_id": item_id, "occurred_at": bucket_dt.astimezone(timezone.utc), "quantity": qty})
     return history
+
+
+def personalize_recommendations(
+    history: list[dict[str, Any]],
+    menu: list[dict[str, Any]],
+    *,
+    delivered_counts: dict[int, int] | None = None,
+    item_ratings: dict[int, float] | None = None,
+    category_ratings: dict[str, float] | None = None,
+    canteen_ratings: dict[str, float] | None = None,
+    preferred_ids: set[int] | None = None,
+    target: datetime | None = None,
+    limit: int = 6,
+) -> list[dict[str, Any]]:
+    """Rank menu items by combining 28-day IST demand forecast with past deliveries and delivery reviews."""
+    delivered_counts = delivered_counts or {}
+    item_ratings = item_ratings or {}
+    category_ratings = category_ratings or {}
+    canteen_ratings = canteen_ratings or {}
+    preferred_ids = preferred_ids or set()
+
+    forecast_rows = predict_demand(history, target=target)
+    forecast_by_id = {int(r["menu_item_id"]): r for r in forecast_rows}
+
+    scored: list[tuple[float, dict[str, Any]]] = []
+    for item in menu:
+        if not item.get("available", True):
+            continue
+        item_id = int(item["id"])
+        f_row = forecast_by_id.get(item_id)
+        base_demand = float(f_row["predicted_demand"]) if f_row else 1.0
+        confidence = f_row["confidence"] if f_row else "early"
+
+        past_rating = item_ratings.get(item_id)
+        past_orders = int(delivered_counts.get(item_id, 0))
+        cat_avg = category_ratings.get(str(item.get("category") or ""))
+        can_avg = canteen_ratings.get(str(item.get("canteen") or ""))
+
+        multiplier = 1.0
+        personalized = False
+        reason = "Trending this hour · 28-day IST forecast"
+
+        if past_rating is not None and past_rating >= 4.0:
+            multiplier = 1.45 + 0.15 * (past_rating - 4.0)
+            personalized = True
+            star_label = f"{past_rating:.1f}".rstrip("0").rstrip(".")
+            reason = f"Because you rated it ★{star_label}"
+        elif past_rating is not None and past_rating <= 2.5:
+            multiplier = 0.25
+            reason = "Lower match based on past rating"
+        elif past_orders > 0 or item_id in preferred_ids:
+            multiplier = 1.25 + min(0.25, 0.08 * max(1, past_orders))
+            personalized = True
+            reason = f"Ordered in {max(1, past_orders)} past delivery" if past_orders == 1 else f"Favorite · {past_orders} past deliveries"
+        elif (cat_avg is not None and cat_avg >= 4.0) or (can_avg is not None and can_avg >= 4.0):
+            multiplier = 1.18
+            personalized = True
+            if cat_avg is not None and cat_avg >= 4.0:
+                reason = f"Matches your ★4+ {item.get('category')} picks"
+            else:
+                reason = f"Top pick from {item.get('canteen')} (rated ★4+)"
+
+        final_score = round(max(0.1, base_demand) * multiplier, 1)
+        scored.append(
+            (
+                final_score,
+                {
+                    **item,
+                    "predicted_demand": final_score,
+                    "confidence": confidence,
+                    "personalized": personalized,
+                    "reason": reason,
+                    "past_rating": round(past_rating, 1) if past_rating is not None else None,
+                    "past_orders_count": past_orders,
+                },
+            )
+        )
+
+    scored.sort(
+        key=lambda pair: (
+            pair[1]["personalized"],
+            pair[0],
+            float(pair[1].get("rating") or 0.0),
+        ),
+        reverse=True,
+    )
+    return [entry for _, entry in scored[:limit]]

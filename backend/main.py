@@ -99,7 +99,7 @@ from payments import (
     verify_razorpay_signature,
     verify_webhook_signature,
 )
-from recommendations import fallback_memory_history, predict_demand
+from recommendations import fallback_memory_history, personalize_recommendations, predict_demand
 from redis_cache import (
     cache_delete_prefix,
     cache_get,
@@ -134,6 +134,7 @@ from store import (
     store_create_support_ticket,
     store_delete_address,
     store_get_coupon,
+    store_get_order_review,
     store_get_profile,
     store_list_addresses,
     store_list_coupons,
@@ -144,6 +145,7 @@ from store import (
     store_save_address,
     store_save_review,
     store_set_campus_one,
+    store_student_delivery_signals,
 )
 
 logging.basicConfig(level=logging.INFO)
@@ -172,6 +174,8 @@ def order_view(order: dict[str, Any], account: Account | None = None) -> dict[st
     refresh_order_metrics()
     view = dict(order)
     view.setdefault("canteen_confirmed", False)
+    if view.get("review") is None and not is_db_enabled():
+        view["review"] = store_get_order_review(order["id"])
     if account is None or account.role != Role.STUDENT or account.credential != order["student"]:
         view.pop("otp", None)
     return view
@@ -624,31 +628,30 @@ async def get_recommendations(account: Account = Depends(current_account)) -> di
         history, preferred = await run_db(db_fetch_demand_history, account.credential)
         if not history:
             history = fallback_memory_history(current_menu)
+        signals = await run_db(store_student_delivery_signals, account.credential, menu_list=current_menu)
     else:
         history = fallback_memory_history(current_menu)
         preferred = set()
+        signals = store_student_delivery_signals(account.credential, mem_orders=orders, menu_list=current_menu)
 
-    scores = predict_demand(history)
-    menu_by_id = {int(item["id"]): item for item in current_menu if item.get("available", True)}
-    picked: list[dict[str, Any]] = []
-    for row in scores:
-        item = menu_by_id.get(row["menu_item_id"])
-        if not item:
-            continue
-        boost = 1.15 if row["menu_item_id"] in preferred else 1.0
-        picked.append(
-            {
-                **item,
-                "predicted_demand": round(row["predicted_demand"] * boost, 1),
-                "confidence": row["confidence"],
-            }
-        )
-        if len(picked) >= 6:
-            break
+    picked = personalize_recommendations(
+        history,
+        current_menu,
+        delivered_counts=signals["delivered_counts"],
+        item_ratings=signals["item_ratings"],
+        category_ratings=signals["category_ratings"],
+        canteen_ratings=signals["canteen_ratings"],
+        preferred_ids=preferred,
+        limit=6,
+    )
 
     payload = {
         "generated_at": now_iso(),
-        "model": "weekday-hour seasonal demand (28-day IST lookback)",
+        "model": "personalized deliveries & reviews + 28-day IST seasonal forecast",
+        "signals_used": {
+            "delivered_orders": signals["delivered_orders_count"],
+            "reviews": signals["reviews_count"],
+        },
         "items": picked,
     }
     await cache_set(cache_key, payload, 300)
@@ -1741,6 +1744,7 @@ async def verify_otp(order_id: str, body: VerifyOtpRequest, account: Account = D
     if simulator:
         simulator.release(rid, order["id"])
     dispatcher.complete_order_for_rider(rid, order["id"], order["destination"])
+    await cache_delete_prefix(f"recommendations:{order['student']}")
     await persist_order(order)
     await broadcast()
     return order_view(order, account)
@@ -1777,6 +1781,7 @@ async def review_order(
     )
     if is_db_enabled():
         menu[:] = await run_db(db_load_menu)
+    order["review"] = review
     await _invalidate_catalog_caches()
     await broadcast()
     return review

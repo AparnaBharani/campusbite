@@ -36,6 +36,7 @@ interface Props {
   onOpenInvoice?: (order: Order) => void;
   onOpenSupport?: (orderId: string) => void;
   onReorder?: (order: Order) => void;
+  onReviewSubmitted?: () => void;
 }
 const steps = [
   { label: 'Order placed' },
@@ -49,14 +50,14 @@ const steps = [
   { label: 'Delivered' },
 ];
 
-export default function OrderTrackerModal({ token, order, orders, campus, live, onClose, onRefresh, onOpenInvoice, onOpenSupport, onReorder }: Props) {
+export default function OrderTrackerModal({ token, order, orders, campus, live, onClose, onRefresh, onOpenInvoice, onOpenSupport, onReorder, onReviewSubmitted }: Props) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [sandboxSession, setSandboxSession] = useState<PaymentOrderSession | null>(null);
   const [messages, setMessages] = useState<OrderMessage[]>([]);
   const [chatInput, setChatInput] = useState('');
   const [callRevealed, setCallRevealed] = useState(false);
-  const [existingReview, setExistingReview] = useState<OrderReview | null>(null);
+  const [existingReview, setExistingReview] = useState<OrderReview | null>(order.review ?? null);
   const [foodRating, setFoodRating] = useState(5);
   const [riderRating, setRiderRating] = useState(5);
   const [reviewTags, setReviewTags] = useState<string[]>(['Hot & Fresh']);
@@ -71,10 +72,14 @@ export default function OrderTrackerModal({ token, order, orders, campus, live, 
 
   useEffect(() => {
     if (order.status !== 'DELIVERED') return;
+    if (order.review) {
+      setExistingReview(order.review);
+      return;
+    }
     listReviewsApi(token)
       .then((all) => setExistingReview(all.find((r) => r.order_id === order.id) ?? null))
       .catch(() => {});
-  }, [order.id, order.status, token]);
+  }, [order.id, order.status, order.review, token]);
 
   const progress = order.status === 'CANCELLED'
     ? -1
@@ -195,7 +200,8 @@ export default function OrderTrackerModal({ token, order, orders, campus, live, 
         comment: reviewComment,
       });
       setExistingReview(saved);
-      setReviewNotice('Thanks! Your ratings updated the canteen score.');
+      setReviewNotice('Thanks! Your ratings updated the canteen score & your recommendations.');
+      onReviewSubmitted?.();
       await onRefresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not submit review');
