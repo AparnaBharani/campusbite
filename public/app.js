@@ -1,6 +1,18 @@
 const app = document.querySelector("#app");
 const toastRegion = document.querySelector("#toast-region");
-const gates = ["Amritam Gate", "Vasishta Gate", "Ganga Gate", "Yagnavalkya Gate"];
+const gates = [
+  "Amritam Gate", "Main gate", "Vasishta Gate", "Ganga Gate", "Yagnavalkya Gate",
+  "Academic Block 1 (AB1)", "Academic Block 2", "Academic Block 3 (AB3)", "Academic Block 4",
+  "Adithi Bhavanam", "Agasthya Bhavanam", "Agastya/Gautama Bhavanam Mess",
+  "Amrita Automative Research & Testing Centre", "Amrita Boys Gym", "Amrita Guest House",
+  "Amrita School of Business", "Amriteshwari Hall", "Aroyga Sadhanam - Boys Gym",
+  "Auditorium", "Brigu Bhavanam", "Central Kitchen", "Central Library",
+  "Corporate and Industry Relations", "Cyber Lab", "Dhanlaxmi Bank",
+  "Fabrication workshop", "Gargi Bhavanam", "Gauthama Bhavanam", "Kapila Hostel",
+  "Maitheyi Bhavanam", "Mythreyi Bhavanam", "Nachiketas Bhavanam", "Natarajar statue",
+  "Shrine", "Temple", "University Clinic", "Vasishta Bhavanam",
+  "Vyasa Maharishi Bhavanam", "Yagnavalkya Bhavanam", "Yagnavalkya Bhavanam Annexe",
+];
 const canteenNames = { MBA: "MBA Canteen", IT: "IT Canteen", MC: "MC Canteen" };
 const foodIcons = { Rolls: "🌯", Snacks: "🥪", Meals: "🍛", Drinks: "🧋" };
 const statusLabels = {

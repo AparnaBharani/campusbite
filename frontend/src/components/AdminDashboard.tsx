@@ -12,7 +12,7 @@ import {
   simulateRiderDrop,
 } from '../api';
 import type { AdminStats, CampusGeoJSON, CancelReason, DispatchState, LiveSnapshot, Order, Session } from '../types';
-import Campus3DMap from './Campus3DMap';
+import LazyCampus3DMap from './LazyCampus3DMap';
 
 interface Props { session: Session; orders: Order[]; campus: CampusGeoJSON | null; live: LiveSnapshot | null; onRefresh: () => Promise<void> }
 const reasons: CancelReason[] = ['Food Over', 'Bad Weather - Cannot Deliver', 'Delivery Partner Unavailable'];
@@ -170,16 +170,16 @@ export default function AdminDashboard({ session, orders, campus, live, onRefres
   const costMatrix = dispatch?.cost_matrix ?? [];
 
   return (
-    <div className="mx-auto max-w-[1500px] space-y-6 px-4 py-7 sm:px-6">
-      <div className="flex flex-wrap items-end justify-between gap-4">
+    <div className="mx-auto max-w-[1400px] space-y-6 px-4 py-7 sm:px-6">
+      <div className="flex flex-wrap items-end justify-between gap-4 rounded-2xl bg-swiggy-ink p-6 text-white shadow-card">
         <div>
-          <div className="text-[10px] font-extrabold uppercase tracking-[.16em] text-swiggy-orange">Admin ops · load-balanced dispatch</div>
-          <h1 className="mt-1 text-2xl font-extrabold">Campus operations</h1>
-          <p className="mt-1 text-sm text-slate-500">5 fixed campus riders, JIT dispatch hold, minimum-cost bipartite matching, batching, and SAGA fault recovery.</p>
+          <div className="text-[10px] font-extrabold uppercase tracking-[.16em] text-swiggy-orange">Swiggy Ops · load-balanced dispatch</div>
+          <h1 className="mt-1 font-display text-2xl font-extrabold">Campus operations</h1>
+          <p className="mt-1 text-sm text-slate-300">5 fixed campus riders, JIT dispatch hold, minimum-cost bipartite matching, batching, and SAGA fault recovery.</p>
         </div>
         {stats && (
           <div className="flex flex-wrap items-center gap-2">
-            <div className={`rounded-xl border px-3 py-2 text-xs font-extrabold ${stats.connected ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-amber-200 bg-amber-50 text-amber-900'}`}>
+            <div className={`rounded-xl px-3.5 py-2 text-xs font-extrabold ${stats.connected ? 'bg-swiggy-green text-white' : 'bg-amber-400 text-swiggy-ink'}`}>
               DB: {stats.connected ? 'PostgreSQL Connected' : 'In-Memory Fallback'} · {stats.total_users.toLocaleString()} users
             </div>
             {[1200, 5000, 9000].map((target) => (
@@ -187,7 +187,7 @@ export default function AdminDashboard({ session, orders, campus, live, onRefres
                 key={target}
                 disabled={busyId === 'scale' || stats.students >= target}
                 onClick={() => void handleScale(target)}
-                className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-extrabold text-slate-700 hover:bg-orange-50 disabled:opacity-45"
+                className="rounded-xl border border-white/20 bg-white/10 px-3 py-2 text-xs font-extrabold text-white hover:bg-white/20 disabled:opacity-45"
               >
                 Scale {target.toLocaleString()}
               </button>
@@ -288,7 +288,7 @@ export default function AdminDashboard({ session, orders, campus, live, onRefres
         })}
       </div>
 
-      <Campus3DMap token={session.token} campus={campus} live={live} orders={orders} />
+      <LazyCampus3DMap token={session.token} campus={campus} live={live} orders={orders} />
 
       <section className="rounded-2xl border border-slate-100 bg-white p-5 shadow-card">
         <div className="flex flex-wrap items-center justify-between gap-2">

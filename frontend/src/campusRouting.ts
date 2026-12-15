@@ -68,6 +68,50 @@ export function createCampusRouter(campus: CampusGeoJSON): CampusRouter {
     }
   }
 
+  const components: Set<string>[] = [];
+  const unseen = new Set(nodes.keys());
+  while (unseen.size) {
+    const root = unseen.values().next().value as string;
+    const component = new Set<string>([root]);
+    const pending = [root];
+    unseen.delete(root);
+    while (pending.length) {
+      const current = pending.pop()!;
+      for (const neighbor of nodes.get(current)!.edges.keys()) {
+        if (!unseen.delete(neighbor)) continue;
+        component.add(neighbor);
+        pending.push(neighbor);
+      }
+    }
+    components.push(component);
+  }
+  while (components.length > 1) {
+    let nearest: { first: string; second: string; distance: number } | null = null;
+    for (let firstIndex = 0; firstIndex < components.length; firstIndex += 1) {
+      for (let secondIndex = firstIndex + 1; secondIndex < components.length; secondIndex += 1) {
+        for (const first of components[firstIndex]) {
+          for (const second of components[secondIndex]) {
+            const weight = distance(
+              point(nodes.get(first)!.coordinate),
+              point(nodes.get(second)!.coordinate),
+              { units: 'kilometers' },
+            );
+            if (!nearest || weight < nearest.distance) nearest = { first, second, distance: weight };
+          }
+        }
+      }
+    }
+    if (!nearest) break;
+    nodes.get(nearest.first)!.edges.set(nearest.second, nearest.distance);
+    nodes.get(nearest.second)!.edges.set(nearest.first, nearest.distance);
+    const firstIndex = components.findIndex((component) => component.has(nearest!.first));
+    const secondIndex = components.findIndex((component) => component.has(nearest!.second));
+    const merged = new Set([...components[firstIndex], ...components[secondIndex]]);
+    components.splice(Math.max(firstIndex, secondIndex), 1);
+    components.splice(Math.min(firstIndex, secondIndex), 1);
+    components.push(merged);
+  }
+
   const resolveLandmark = (name: string): Coordinate | null => {
     const key = normalize(name);
     const exact = landmarks.get(key);

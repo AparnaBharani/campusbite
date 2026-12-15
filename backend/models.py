@@ -39,6 +39,19 @@ class LoginRequest(BaseModel):
     password: str | None = Field(default=None, max_length=128)
 
 
+class RequestOtpRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=120)
+
+
+class VerifyEmailOtpRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=120)
+    code: str = Field(pattern=r"^\d{6}$")
+
+
+class SetPasswordRequest(BaseModel):
+    password: str = Field(min_length=6, max_length=128)
+
+
 class RegisterRequest(BaseModel):
     credential: str = Field(min_length=3, max_length=40, pattern=r"^[A-Za-z0-9._-]+$")
     name: str = Field(min_length=2, max_length=80)
@@ -87,6 +100,7 @@ class AutoAssignRequest(BaseModel):
 class ManualAssignRequest(BaseModel):
     order_id: str = Field(min_length=2, max_length=40)
     rider_id: str = Field(min_length=2, max_length=40)
+    force: bool = False
 
 
 class SimulateDropRequest(BaseModel):
@@ -219,6 +233,7 @@ class Order(BaseModel):
     rider_status: str | None = None
     rider_accepted: bool = False
     rider_requested_at: float | None = None
+    canteen_confirmed: bool = False
     prep_minutes: int = 6
     prep_duration_sec: int = 360
     prep_remaining_sec: int = 0

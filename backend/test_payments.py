@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -19,6 +20,7 @@ from models import (  # noqa: E402
     CancelReason,
     ConfirmUtrRequest,
     CreateOrderRequest,
+    ManualAssignRequest,
     OrderItemInput,
     OrderStatus,
     ScaleUsersRequest,
@@ -207,6 +209,83 @@ class PaymentFlowTests(unittest.IsolatedAsyncioTestCase):
                 account=student,
             )
             self.assertEqual(cancelled["status"], OrderStatus.CANCELLED.value)
+
+    async def test_paid_first_order_canteen_confirmation_is_idempotent(self) -> None:
+        student = ACCOUNTS["CB.SC.U4AIE24220"]
+        canteen = ACCOUNTS["MC"]
+        order = await main.create_order(
+            CreateOrderRequest(
+                canteen="Main Canteen",
+                destination="Gargi Bhavanam",
+                items=[OrderItemInput(item_id=4, quantity=1)],
+            ),
+            account=student,
+        )
+        session = await main.create_order_payment(order["id"], account=student)
+        paid = await main.verify_order_payment(
+            order["id"],
+            VerifyPaymentRequest(
+                gateway_order_id=session["gateway_order_id"],
+                payment_id=session["sandbox_payment_id"],
+                signature=session["sandbox_signature"],
+            ),
+            account=student,
+        )
+        self.assertEqual(paid["status"], OrderStatus.PREPARING_AWAITING_RIDER.value)
+        self.assertFalse(paid["canteen_confirmed"])
+
+        acknowledged = await main.accept_order(
+            order["id"], AcceptOrderRequest(prep_minutes=6), account=canteen
+        )
+        repeated = await main.accept_order(
+            order["id"], AcceptOrderRequest(prep_minutes=6), account=canteen
+        )
+        self.assertTrue(acknowledged["canteen_confirmed"])
+        self.assertEqual(repeated["status"], acknowledged["status"])
+        self.assertTrue(repeated["canteen_confirmed"])
+
+    def test_food_received_advances_when_auto_dispatch_is_disabled(self) -> None:
+        order = {
+            "id": "DEMO1234",
+            "status": OrderStatus.FOOD_RECEIVED.value,
+            "food_received_at": time.time() - 1,
+        }
+        main.orders[order["id"]] = order
+        with (
+            patch.object(main, "GpsSimulator", FakeSimulator),
+            patch.dict(os.environ, {"AUTO_DISPATCH_DEMO": "false"}),
+        ):
+            changed = main.auto_progress_demo_orders()
+
+        self.assertEqual(changed, [order])
+        self.assertEqual(order["status"], OrderStatus.OUT_FOR_DELIVERY.value)
+        self.assertEqual(order["rider_status"], "OUT_FOR_DELIVERY")
+
+    async def test_manual_assignment_rejects_unpaid_or_terminal_orders_by_default(self) -> None:
+        student = ACCOUNTS["CB.SC.U4AIE24220"]
+        admin = ACCOUNTS["Admin1"]
+        order = await main.create_order(
+            CreateOrderRequest(
+                canteen="Main Canteen",
+                destination="Gargi Bhavanam",
+                items=[OrderItemInput(item_id=4, quantity=1)],
+            ),
+            account=student,
+        )
+        with self.assertRaises(main.HTTPException) as unpaid:
+            await main.dispatch_manual_assign(
+                ManualAssignRequest(order_id=order["id"], rider_id="RIDER-01"),
+                account=admin,
+            )
+        self.assertEqual(unpaid.exception.status_code, 409)
+
+        main.orders[order["id"]].update(status=OrderStatus.DELIVERED.value, payment_status="PAID")
+        with self.assertRaises(main.HTTPException) as terminal:
+            await main.dispatch_manual_assign(
+                ManualAssignRequest(order_id=order["id"], rider_id="RIDER-01"),
+                account=admin,
+            )
+        self.assertEqual(terminal.exception.status_code, 409)
 
     async def test_direct_upi_utr_safety_and_canteen_verification(self) -> None:
         student = ACCOUNTS["CB.SC.U4AIE24220"]

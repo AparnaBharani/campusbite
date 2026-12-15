@@ -54,7 +54,7 @@ DEFAULT_RIDERS = [
 
 CORE_ACCOUNTS = [
     ("CB.SC.U4AIE24220", "cb.sc.u4aie24220@cb.students.amrita.edu", "Student (CB.SC.U4AIE24220)", "STUDENT", [], None),
-    ("MC", "mc.canteen@amrita.edu", "Main Canteen Partner (MC)", "CANTEEN", ["Main Canteen", "IT Canteen"], None),
+    ("MC", "mc.canteen@amrita.edu", "Main Canteen Partner (MC)", "CANTEEN", ["Main Canteen"], None),
     ("IT", "it.canteen@amrita.edu", "IT Canteen Partner (IT)", "CANTEEN", ["IT Canteen"], None),
     ("MBA", "mba.canteen@amrita.edu", "MBA Canteen Partner (MBA)", "CANTEEN", ["MBA Canteen"], None),
     ("Admin1", "admin@amrita.edu", "Admin Ops (Admin1)", "ADMIN", [], None),
@@ -62,6 +62,7 @@ CORE_ACCOUNTS = [
     ("Arjun", "arjun.rider02@amrita.edu", "Arjun (Campus Rider)", "RIDER", [], "RIDER-02"),
     ("Karthik", "karthik.rider03@amrita.edu", "Karthik (Campus Rider)", "RIDER", [], "RIDER-03"),
     ("Deepak", "deepak.rider04@amrita.edu", "Deepak (Campus Rider)", "RIDER", [], "RIDER-04"),
+    ("Vikram", "vikram.rider05@amrita.edu", "Vikram (Campus Rider)", "RIDER", [], "RIDER-05"),
 ]
 
 _pool: Any = None
@@ -220,7 +221,12 @@ def _seed_initial_data(conn: Any, *, seed_count: int = DEFAULT_SEED_USERS) -> No
             """
             INSERT INTO users (credential, email, name, role, canteens, rider_id)
             VALUES (%s, %s, %s, %s, %s, %s)
-            ON CONFLICT (credential) DO NOTHING
+            ON CONFLICT (credential) DO UPDATE SET
+              email = EXCLUDED.email,
+              name = EXCLUDED.name,
+              role = EXCLUDED.role,
+              canteens = EXCLUDED.canteens,
+              rider_id = EXCLUDED.rider_id
             """,
             (cred, email, name, role, canteens, rider_id),
         )

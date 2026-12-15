@@ -8,6 +8,7 @@ export interface OrderItem { item_id: number; name: string; quantity: number; un
 export interface Order {
   id: string; student: string; canteen: string; destination: string; items: OrderItem[]; total: number;
   status: OrderStatus; cancel_reason: CancelReason | null; payment_status: 'UNPAID' | 'PENDING_VERIFICATION' | 'PAID'; paid_to: string | null;
+  canteen_confirmed?: boolean;
   payment_gateway?: string | null; payment_method?: string | null; payment_app?: string | null;
   payment_id?: string | null; payment_utr?: string | null; payment_note?: string | null;
   gateway_order_id?: string | null; upi_id?: string | null;
@@ -146,7 +147,13 @@ export interface VerifyPaymentPayload {
 export interface Rider { id: string; name: string; status: string; position: [number, number]; bearing: number; speed_kmh: number; order_id: string | null; route: [number, number][]; location_source?: 'simulator' | 'gps' | 'simulation' }
 export interface LiveRoute { order_id: string; rider_id: string; coordinates: [number, number][] }
 export interface LiveSnapshot { type: 'live'; timestamp: number; riders: Rider[]; routes: LiveRoute[]; orders: Order[]; menu?: MenuItem[] }
+export interface SmtpStatus { configured: boolean; host: string | null; port: number | null; from_address: string | null; is_local_catcher: boolean; allow_local_catcher: boolean; allowed_student_domains: string[]; enforce_staff_passwords?: boolean }
+export interface CampusLocations { canteens: string[]; destinations: string[] }
+export interface SearchDishResult extends MenuItem { search_score: number; matched_by: 'exact-name' | 'semantic-hybrid'; intent_match?: string }
+export interface SearchResponse { query: string; mode: string; items: SearchDishResult[] }
+export interface RecommendationItem extends MenuItem { predicted_demand: number; confidence: 'high' | 'medium' | 'early' }
+export interface RecommendationsResponse { generated_at: string; model: string; items: RecommendationItem[] }
 export type CampusGeoJSON = GeoJSON.FeatureCollection<GeoJSON.Geometry, Record<string, unknown>>;
 export interface CampusMapData { center: [number, number]; roads: GeoJSON.FeatureCollection; buildings: GeoJSON.FeatureCollection; canteens: Record<string, [number, number]>; destinations: Record<string, [number, number]> }
 export interface CampusRoute { coordinates: [number, number][]; distance_m: number; eta_min: number }
-export interface RiderLocationMessage { type: 'rider_location'; rider_id: string; order_id: string; coordinates: [number, number]; source: 'gps' | 'simulation' }
+export interface RiderLocationMessage { type: 'rider_location'; rider_id: string; order_id: string; lat: number; lon: number; source: 'gps' | 'simulation' }

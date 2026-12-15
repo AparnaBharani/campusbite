@@ -25,26 +25,54 @@ CACHE = Path(
 GRAPH_FILE = CACHE / "amrita_graph.graphml"
 ROADS_FILE = CACHE / "amrita_roads.geojson"
 BUILDINGS_FILE = CACHE / "amrita_buildings.geojson"
+GEOJSON_FILE = Path(__file__).parent / "data" / "amrita_campus.geojson"
 
 CANTEENS: dict[str, tuple[float, float]] = {
-    "Main Canteen": (76.9012, 10.9025),
-    "IT Canteen": (76.8998, 10.9036),
-    "MBA Canteen": (76.9022, 10.9018),
+    "Main Canteen": (76.9037, 10.90015),
+    "IT Canteen": (76.89807, 10.90493),
+    "MBA Canteen": (76.90215, 10.90462),
 }
 DESTINATIONS: dict[str, tuple[float, float]] = {
-    "Amritam Gate": (76.9045, 10.9008),
-    # Legacy hostel-gate names from the HTML prototype are retained. Their
-    # campus-internal positions are approximate; each is road-snapped at load.
-    "Vasishta Gate": (76.8979, 10.9026),
-    "Ganga Gate": (76.8985, 10.9019),
-    "Yagnavalkya Gate": (76.8990, 10.9012),
-    "Agasthya Bhavanam": (76.8985, 10.9019),
-    "Vasishta Bhavanam": (76.8979, 10.9026),
-    "Yagnavalkya Bhavanam": (76.8990, 10.9012),
-    "Mythreyi Bhavanam": (76.9018, 10.9044),
-    "Gargi Bhavanam": (76.9026, 10.9048),
-    "Academic Block 1 (AB1)": (76.9006, 10.9029),
-    "Academic Block 3 (AB3)": (76.8994, 10.9041),
+    "Amritam Gate": (76.90061, 10.89927),
+    "Main gate": (76.90061, 10.89927),
+    "Vasishta Gate": (76.89603, 10.90165),
+    "Ganga Gate": (76.89619, 10.90304),
+    "Yagnavalkya Gate": (76.9048, 10.90141),
+    "Academic Block 1 (AB1)": (76.9028, 10.9005),
+    "Academic Block 2": (76.89842, 10.90417),
+    "Academic Block 3 (AB3)": (76.89752, 10.90622),
+    "Academic Block 4": (76.90447, 10.905),
+    "Adithi Bhavanam": (76.89886, 10.90743),
+    "Agasthya Bhavanam": (76.89622, 10.90253),
+    "Agastya/Gautama Bhavanam Mess": (76.89619, 10.90304),
+    "Amrita Automative Research & Testing Centre": (76.89571, 10.90382),
+    "Amrita Boys Gym": (76.90205, 10.90185),
+    "Amrita Guest House": (76.89883, 10.90145),
+    "Amrita School of Business": (76.90183, 10.90446),
+    "Amriteshwari Hall": (76.90381, 10.90049),
+    "Aroyga Sadhanam - Boys Gym": (76.89478, 10.9015),
+    "Auditorium": (76.90259, 10.9045),
+    "Brigu Bhavanam": (76.9067, 10.90488),
+    "Central Kitchen": (76.90127, 10.90141),
+    "Central Library": (76.8991, 10.9044),
+    "Corporate and Industry Relations": (76.90191, 10.90543),
+    "Cyber Lab": (76.89871, 10.90477),
+    "Dhanlaxmi Bank": (76.90029, 10.89963),
+    "Fabrication workshop": (76.89534, 10.90505),
+    "Gargi Bhavanam": (76.89979, 10.90302),
+    "Gauthama Bhavanam": (76.89715, 10.90278),
+    "Kapila Hostel": (76.90055, 10.90438),
+    "Maitheyi Bhavanam": (76.90125, 10.90076),
+    "Mythreyi Bhavanam": (76.90125, 10.90076),
+    "Nachiketas Bhavanam": (76.90477, 10.90051),
+    "Natarajar statue": (76.89843, 10.9033),
+    "Shrine": (76.90093, 10.90208),
+    "Temple": (76.90115, 10.90214),
+    "University Clinic": (76.90182, 10.90175),
+    "Vasishta Bhavanam": (76.89603, 10.90165),
+    "Vyasa Maharishi Bhavanam": (76.90576, 10.90166),
+    "Yagnavalkya Bhavanam": (76.9048, 10.90141),
+    "Yagnavalkya Bhavanam Annexe": (76.90503, 10.90285),
 }
 
 
@@ -52,8 +80,160 @@ def _distance_m(a: tuple[float, float], b: tuple[float, float]) -> float:
     return math.hypot((a[0] - b[0]) * 111_320 * math.cos(math.radians(a[1])), (a[1] - b[1]) * 111_320)
 
 
+def _route_weight(a: tuple[float, float], b: tuple[float, float]) -> float:
+    lon1, lat1, lon2, lat2 = map(math.radians, (a[0], a[1], b[0], b[1]))
+    dlat = lat2 - lat1
+    dlon = lon2 - lon1
+    value = math.sin(dlat / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin(dlon / 2) ** 2
+    return 2 * 6371 * math.asin(min(1.0, math.sqrt(value)))
+
+
 def _feature_collection(features: list[dict[str, Any]]) -> dict[str, Any]:
     return {"type": "FeatureCollection", "features": features}
+
+
+def _geojson_graph(data: dict[str, Any]) -> tuple[nx.MultiDiGraph, dict[str, Any], dict[str, Any]]:
+    graph = nx.MultiDiGraph(crs="EPSG:4326", campus_connect_source="amrita_campus.geojson")
+    roads: list[dict[str, Any]] = []
+    buildings: list[dict[str, Any]] = []
+    node_ids: dict[tuple[float, float], int] = {}
+    adjacency: dict[int, list[tuple[int, float]]] = {}
+
+    def get_node(coordinate: list[float]) -> int:
+        key = (round(float(coordinate[0]), 7), round(float(coordinate[1]), 7))
+        if key not in node_ids:
+            node_id = len(node_ids) + 1
+            node_ids[key] = node_id
+            graph.add_node(node_id, x=key[0], y=key[1])
+        return node_ids[key]
+
+    for feature in data.get("features", []):
+        properties = feature.get("properties") or {}
+        geometry = feature.get("geometry") or {}
+        coordinates = geometry.get("coordinates")
+        if not isinstance(coordinates, list):
+            continue
+        if geometry.get("type") == "LineString" and properties.get("highway"):
+            roads.append(feature)
+            for first, second in zip(coordinates, coordinates[1:]):
+                a = get_node(first)
+                b = get_node(second)
+                if a == b:
+                    continue
+                first_coord = (float(first[0]), float(first[1]))
+                second_coord = (float(second[0]), float(second[1]))
+                weight = _route_weight(first_coord, second_coord)
+                graph.add_edge(a, b, length=weight, geometry=LineString((first_coord, second_coord)), highway=properties["highway"])
+                graph.add_edge(b, a, length=weight, geometry=LineString((second_coord, first_coord)), highway=properties["highway"])
+                adjacency.setdefault(a, []).append((b, weight))
+                adjacency.setdefault(b, []).append((a, weight))
+        if "building" in properties and geometry.get("type") in ("Polygon", "MultiPolygon"):
+            buildings.append(feature)
+
+    components = [set(component) for component in nx.connected_components(graph.to_undirected())]
+    while len(components) > 1:
+        best: tuple[float, int, int] | None = None
+        for first_component in components:
+            for second_component in components:
+                if first_component is second_component:
+                    continue
+                for first in first_component:
+                    first_coord = (float(graph.nodes[first]["x"]), float(graph.nodes[first]["y"]))
+                    for second in second_component:
+                        second_coord = (float(graph.nodes[second]["x"]), float(graph.nodes[second]["y"]))
+                        distance = _distance_m(first_coord, second_coord)
+                        if best is None or distance < best[0]:
+                            best = (distance, first, second)
+        if best is None:
+            break
+        distance, first, second = best
+        first_coord = (float(graph.nodes[first]["x"]), float(graph.nodes[first]["y"]))
+        second_coord = (float(graph.nodes[second]["x"]), float(graph.nodes[second]["y"]))
+        weight = _route_weight(first_coord, second_coord)
+        graph.add_edge(first, second, length=weight, geometry=LineString((first_coord, second_coord)), highway="campus_connector")
+        graph.add_edge(second, first, length=weight, geometry=LineString((second_coord, first_coord)), highway="campus_connector")
+        adjacency.setdefault(first, []).append((second, weight))
+        adjacency.setdefault(second, []).append((first, weight))
+        road_feature = {
+            "type": "Feature",
+            "properties": {"name": "Campus road connector", "highway": "campus_connector"},
+            "geometry": mapping(LineString((first_coord, second_coord))),
+        }
+        roads.append(road_feature)
+        data.setdefault("features", []).append(road_feature)
+        merged = components.pop(components.index(next(component for component in components if first in component)))
+        other = components.pop(components.index(next(component for component in components if second in component)))
+        components.append(merged | other)
+
+    graph.graph["campus_connect_adjacency"] = adjacency
+    return graph, _feature_collection(roads), _feature_collection(buildings)
+
+
+def _normalize_landmark(value: str) -> str:
+    return " ".join("".join(character.lower() if character.isalnum() else " " for character in value).split())
+
+
+def _polygon_center(geometry: dict[str, Any]) -> tuple[float, float] | None:
+    geometry_type = geometry.get("type")
+    coordinates = geometry.get("coordinates")
+    if geometry_type == "Point" and isinstance(coordinates, list) and len(coordinates) >= 2:
+        return float(coordinates[0]), float(coordinates[1])
+    if geometry_type == "Polygon":
+        rings = [coordinates[0]] if coordinates else []
+    elif geometry_type == "MultiPolygon":
+        rings = [polygon[0] for polygon in coordinates if polygon]
+    else:
+        return None
+    weighted_x = weighted_y = total_area = 0.0
+    for ring in rings:
+        area = center_x = center_y = 0.0
+        for first, second in zip(ring, ring[1:]):
+            cross = first[0] * second[1] - second[0] * first[1]
+            area += cross
+            center_x += (first[0] + second[0]) * cross
+            center_y += (first[1] + second[1]) * cross
+        if area:
+            weighted_x += center_x / (3 * area) * abs(area / 2)
+            weighted_y += center_y / (3 * area) * abs(area / 2)
+            total_area += abs(area / 2)
+    if total_area == 0:
+        return None
+    return weighted_x / total_area, weighted_y / total_area
+
+
+LANDMARK_ALIASES = {
+    "amritam gate": ("main gate",),
+    "vasishta gate": ("vasishta bhavanam",),
+    "ganga gate": ("agastya/gautama bhavanam mess", "agasthya bhavanam"),
+    "yagnavalkya gate": ("yagnavalkya bhavanam",),
+    "mythreyi bhavanam": ("maitheyi bhavanam",),
+    "academic block 1 ab1": ("academic block 1 school of engineering",),
+    "academic block 3 ab3": ("academic block 3 international school of law",),
+}
+
+
+def _geojson_landmarks(data: dict[str, Any]) -> dict[str, tuple[float, float]]:
+    landmarks: dict[str, tuple[float, float]] = {}
+    for feature in data.get("features", []):
+        name = (feature.get("properties") or {}).get("name")
+        if isinstance(name, str):
+            center = _polygon_center(feature.get("geometry") or {})
+            if center:
+                landmarks[_normalize_landmark(name)] = center
+    resolved: dict[str, tuple[float, float]] = {}
+    for name in (*CANTEENS, *DESTINATIONS):
+        key = _normalize_landmark(name)
+        coordinate = landmarks.get(key)
+        if coordinate is None:
+            for alias in LANDMARK_ALIASES.get(key, ()):
+                coordinate = landmarks.get(_normalize_landmark(alias))
+                if coordinate is not None:
+                    break
+        if coordinate is None:
+            coordinate = next((point for candidate, point in landmarks.items() if candidate in key or key in candidate), None)
+        if coordinate is not None:
+            resolved[name] = coordinate
+    return resolved
 
 
 def _catmull_rom(points: list[tuple[float, float]], steps: int = 8) -> list[tuple[float, float]]:
@@ -158,8 +338,23 @@ class CampusMap:
         self.roads: dict[str, Any] = _feature_collection([])
         self.buildings: dict[str, Any] = _feature_collection([])
         self.landmark_nodes: dict[str, int] = {}
+        self.landmark_coordinates: dict[str, tuple[float, float]] = {}
 
     def load(self) -> None:
+        if GEOJSON_FILE.is_file():
+            try:
+                data = json.loads(GEOJSON_FILE.read_text(encoding="utf-8"))
+                self.graph, self.roads, self.buildings = _geojson_graph(data)
+                self.landmark_coordinates = _geojson_landmarks(data)
+                self._snap_landmarks()
+                log.info(
+                    "Loaded shared Ettimadai campus GeoJSON (%d road nodes, %d connected components)",
+                    self.graph.number_of_nodes(),
+                    nx.number_connected_components(self.graph.to_undirected()),
+                )
+                return
+            except Exception as exc:
+                log.warning("Shared campus GeoJSON could not be loaded; trying existing map sources: %s", exc)
         CACHE.mkdir(parents=True, exist_ok=True)
         try:
             if GRAPH_FILE.exists() and ROADS_FILE.exists() and BUILDINGS_FILE.exists():
@@ -208,46 +403,90 @@ class CampusMap:
             xs = [float(self.graph.nodes[n]["x"]) for n in self.graph.nodes]
             ys = [float(self.graph.nodes[n]["y"]) for n in self.graph.nodes]
             for name, (lng, lat) in {**CANTEENS, **DESTINATIONS}.items():
+                target = self.landmark_coordinates.get(name, (lng, lat))
                 try:
-                    self.landmark_nodes[name] = ox.distance.nearest_nodes(self.graph, X=lng, Y=lat)
+                    self.landmark_nodes[name] = ox.distance.nearest_nodes(self.graph, X=target[0], Y=target[1])
                 except Exception:
-                    self.landmark_nodes[name] = min(self.graph.nodes, key=lambda n: _distance_m((lng, lat), (xs[list(self.graph.nodes).index(n)], ys[list(self.graph.nodes).index(n)])))
+                    self.landmark_nodes[name] = min(self.graph.nodes, key=lambda n: _distance_m(target, (xs[list(self.graph.nodes).index(n)], ys[list(self.graph.nodes).index(n)])))
         except Exception:
             nodes = list(self.graph.nodes)
             for name, (lng, lat) in {**CANTEENS, **DESTINATIONS}.items():
-                self.landmark_nodes[name] = min(nodes, key=lambda n: _distance_m((lng, lat), (float(self.graph.nodes[n]["x"]), float(self.graph.nodes[n]["y"]))))
+                target = self.landmark_coordinates.get(name, (lng, lat))
+                self.landmark_nodes[name] = min(nodes, key=lambda n: _distance_m(target, (float(self.graph.nodes[n]["x"]), float(self.graph.nodes[n]["y"]))))
 
     def route(self, start_name: str, end_name: str) -> list[list[float]]:
         if not self.landmark_nodes:
             self._snap_landmarks()
         start = self.landmark_nodes[start_name]
         end = self.landmark_nodes[end_name]
-        graph = self.graph
-        try:
-            nodes = nx.shortest_path(graph, source=start, target=end, weight="length")
-        except (nx.NetworkXNoPath, nx.NodeNotFound):
-            nodes = nx.shortest_path(graph.to_undirected(), source=start, target=end, weight="length")
-        points: list[list[float]] = []
-        for a, b in zip(nodes, nodes[1:]):
-            edge_data = graph.get_edge_data(a, b) or graph.to_undirected().get_edge_data(a, b) or {}
-            data = min(edge_data.values(), key=lambda edge: float(edge.get("length", 0))) if edge_data else {}
-            geometry = data.get("geometry")
-            if isinstance(geometry, str):
-                try:
-                    geometry = wkt.loads(geometry)
-                except Exception:
-                    geometry = None
-            coords = list(geometry.coords) if geometry is not None else [(self.graph.nodes[a]["x"], self.graph.nodes[a]["y"]), (self.graph.nodes[b]["x"], self.graph.nodes[b]["y"])]
-            segment = [[float(x), float(y)] for x, y in coords]
-            if points and segment and points[-1] == segment[0]:
-                segment = segment[1:]
-            points.extend(segment)
-        if not points:
-            node = self.graph.nodes[start]
-            points = [[float(node["x"]), float(node["y"])]]
-        return points
+        adjacency = self.graph.graph.get("campus_connect_adjacency")
+        if adjacency is None:
+            adjacency = {}
+            for a, b, data in self.graph.edges(data=True):
+                adjacency.setdefault(a, []).append((b, float(data.get("length", 0))))
+        distances = {start: 0.0}
+        previous: dict[int, int] = {}
+        unvisited = set(self.graph.nodes)
+        while unvisited:
+            current = None
+            best = math.inf
+            for candidate in unvisited:
+                value = distances.get(candidate, math.inf)
+                if value < best:
+                    current = candidate
+                    best = value
+            if current is None or best == math.inf:
+                break
+            if current == end:
+                break
+            unvisited.remove(current)
+            for neighbor, weight in adjacency.get(current, []):
+                if neighbor not in unvisited:
+                    continue
+                candidate_distance = best + weight
+                if candidate_distance < distances.get(neighbor, math.inf):
+                    distances[neighbor] = candidate_distance
+                    previous[neighbor] = current
+        if end not in distances:
+            raise nx.NetworkXNoPath(f"No campus road path between {start_name} and {end_name}")
+        path = [end]
+        while path[0] != start:
+            parent = previous.get(path[0])
+            if parent is None:
+                raise nx.NetworkXNoPath(f"No campus road path between {start_name} and {end_name}")
+            path.insert(0, parent)
+        return [[float(self.graph.nodes[node]["x"]), float(self.graph.nodes[node]["y"])] for node in path]
+
+    def snap_to_route(self, route: list[list[float]], position: list[float]) -> tuple[list[float], int, float]:
+        if len(route) < 2:
+            return (route[0] if route else position), 0, 0.0
+        longitude_scale = 111_320 * math.cos(math.radians(position[1]))
+        latitude_scale = 111_320
+        px, py = position[0] * longitude_scale, position[1] * latitude_scale
+        best_distance = math.inf
+        snapped = route[0]
+        best_index = 0
+        best_fraction = 0.0
+        for index, (first, second) in enumerate(zip(route, route[1:])):
+            ax, ay = first[0] * longitude_scale, first[1] * latitude_scale
+            bx, by = second[0] * longitude_scale, second[1] * latitude_scale
+            dx, dy = bx - ax, by - ay
+            denominator = dx * dx + dy * dy
+            fraction = 0.0 if denominator == 0 else max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / denominator))
+            candidate = [first[0] + (second[0] - first[0]) * fraction, first[1] + (second[1] - first[1]) * fraction]
+            distance = math.hypot((candidate[0] - position[0]) * longitude_scale, (candidate[1] - position[1]) * latitude_scale)
+            if distance < best_distance:
+                best_distance = distance
+                snapped = candidate
+                best_index = index
+                best_fraction = fraction
+        return snapped, best_index, best_fraction
 
     def geojson(self) -> dict[str, Any]:
-        return {"center": [CENTER[1], CENTER[0]], "roads": self.roads, "buildings": self.buildings,
-                "canteens": {key: [lng, lat] for key, (lng, lat) in CANTEENS.items()},
-                "destinations": {key: [lng, lat] for key, (lng, lat) in DESTINATIONS.items()}}
+        return {
+            "center": [CENTER[1], CENTER[0]],
+            "roads": self.roads,
+            "buildings": self.buildings,
+            "canteens": {key: list(self.landmark_coordinates.get(key, val)) for key, val in CANTEENS.items()},
+            "destinations": {key: list(self.landmark_coordinates.get(key, val)) for key, val in DESTINATIONS.items()},
+        }

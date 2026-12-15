@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   api,
   bulkMenuAvailability,
@@ -9,7 +9,10 @@ import {
   markOrderReady,
   updateMenuItem,
 } from '../api';
+import { notifyBrowser, playNotificationChime, requestNotificationPermission } from '../notifications';
 import type { CancelReason, LiveSnapshot, MenuItem, Order, Session } from '../types';
+import { FoodArtwork } from './FoodArtwork';
+import ToastStack, { type ToastItem } from './ToastStack';
 
 interface Props {
   session: Session;
@@ -35,6 +38,10 @@ export default function CanteenDashboard({ session, orders, live, onRefresh }: P
   const [busyId, setBusyId] = useState('');
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [soundEnabled, setSoundEnabled] = useState(true);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const seenOrderIdsRef = useRef<Set<string> | null>(null);
+  const seenUtrIdsRef = useRef<Set<string>>(new Set());
 
   // Editable menu state
   const [menu, setMenu] = useState<MenuItem[]>([]);
@@ -73,18 +80,48 @@ export default function CanteenDashboard({ session, orders, live, onRefresh }: P
 
   const canteenOrders = useMemo(() => orders.filter((order) => order.canteen === filter), [orders, filter]);
 
+  useEffect(() => {
+    if (seenOrderIdsRef.current === null) {
+      seenOrderIdsRef.current = new Set(canteenOrders.map((o) => o.id));
+      for (const o of canteenOrders) {
+        if (o.payment_status === 'PENDING_VERIFICATION') seenUtrIdsRef.current.add(o.id);
+      }
+      return;
+    }
+    for (const o of canteenOrders) {
+      if (!seenOrderIdsRef.current.has(o.id) && !['DELIVERED', 'CANCELLED'].includes(o.status)) {
+        seenOrderIdsRef.current.add(o.id);
+        if (soundEnabled) playNotificationChime('order');
+        notifyBrowser(`New Order #${o.id} · ${o.canteen}`, `${o.items.map((i) => `${i.name} × ${i.quantity}`).join(', ')} → ${o.destination}`);
+        setToasts((prev) => [
+          { id: `${o.id}-${Date.now()}`, title: `New Order #${o.id}`, message: `₹${o.total} · ${o.destination}`, tone: 'warning' },
+          ...prev.slice(0, 3),
+        ]);
+      } else if (o.payment_status === 'PENDING_VERIFICATION' && !seenUtrIdsRef.current.has(o.id)) {
+        seenUtrIdsRef.current.add(o.id);
+        if (soundEnabled) playNotificationChime('alert');
+        notifyBrowser(`Verify UPI UTR · #${o.id}`, `UTR ${o.payment_utr ?? ''} submitted for ₹${o.total}`);
+        setToasts((prev) => [
+          { id: `utr-${o.id}-${Date.now()}`, title: `Verify UTR #${o.id}`, message: `UTR ${o.payment_utr ?? ''} · ₹${o.total}`, tone: 'info' },
+          ...prev.slice(0, 3),
+        ]);
+      }
+    }
+  }, [canteenOrders, soundEnabled]);
+
   const filteredOrders = useMemo(() => {
     if (orderFilter === 'action') {
       return canteenOrders.filter(
         (o) =>
           o.status === 'PLACED' ||
           o.status === 'AVAILABLE_PENDING_PAYMENT' ||
+          (o.payment_status === 'PAID' && !o.canteen_confirmed) ||
           o.payment_status === 'PENDING_VERIFICATION',
       );
     }
     if (orderFilter === 'kitchen') {
       return canteenOrders.filter(
-        (o) => o.status === 'PREPARING' || o.status === 'PREPARING_AWAITING_RIDER',
+        (o) => ['PREPARING', 'PREPARING_AWAITING_RIDER', 'RIDER_AT_CANTEEN', 'FOOD_RECEIVED'].includes(o.status),
       );
     }
     if (orderFilter === 'completed') {
@@ -110,10 +147,10 @@ export default function CanteenDashboard({ session, orders, live, onRefresh }: P
 
   const stats = useMemo(() => {
     const actionCount = canteenOrders.filter(
-      (o) => o.status === 'PLACED' || o.status === 'AVAILABLE_PENDING_PAYMENT' || o.payment_status === 'PENDING_VERIFICATION',
+      (o) => o.status === 'PLACED' || o.status === 'AVAILABLE_PENDING_PAYMENT' || (o.payment_status === 'PAID' && !o.canteen_confirmed) || o.payment_status === 'PENDING_VERIFICATION',
     ).length;
     const kitchenCount = canteenOrders.filter(
-      (o) => o.status === 'PREPARING' || o.status === 'PREPARING_AWAITING_RIDER',
+      (o) => ['PREPARING', 'PREPARING_AWAITING_RIDER', 'RIDER_AT_CANTEEN', 'FOOD_RECEIVED'].includes(o.status),
     ).length;
     const deliveredOrders = canteenOrders.filter((o) => o.status === 'DELIVERED');
     const paidOrders = canteenOrders.filter((o) => o.payment_status === 'PAID' && o.status !== 'CANCELLED');
@@ -325,22 +362,22 @@ export default function CanteenDashboard({ session, orders, live, onRefresh }: P
   const allPaused = canteenMenu.length > 0 && stats.inStockCount === 0;
 
   return (
-    <div className="mx-auto max-w-6xl space-y-6 px-4 py-7 sm:px-6">
+    <div className="mx-auto max-w-[1280px] space-y-6 px-4 py-7 sm:px-6">
       {/* Header & Canteen Switcher */}
-      <div className="flex flex-wrap items-end justify-between gap-4">
+      <div className="flex flex-wrap items-end justify-between gap-4 rounded-2xl bg-swiggy-ink p-6 text-white shadow-card">
         <div>
           <div className="text-[10px] font-extrabold uppercase tracking-[.16em] text-swiggy-orange">
-            Partner Console · {filter}
+            Swiggy Partner Console · {filter}
           </div>
-          <h1 className="mt-1 text-2xl font-extrabold">{filter} Partner Hub</h1>
-          <p className="mt-1 text-sm text-slate-500">
+          <h1 className="mt-1 font-display text-2xl font-extrabold">{filter} Partner Hub</h1>
+          <p className="mt-1 text-sm text-slate-300">
             Manage live student orders, verify UPI UTRs, edit dishes/prices/prep times, and track kitchen demand.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           {managedCanteens.length > 1 ? (
-            <div className="flex rounded-xl border border-slate-200 bg-white p-1">
+            <div className="flex rounded-xl border border-white/15 bg-white/10 p-1">
               {managedCanteens.map((name) => (
                 <button
                   key={name}
@@ -352,7 +389,7 @@ export default function CanteenDashboard({ session, orders, live, onRefresh }: P
                     setNotice('');
                   }}
                   className={`rounded-lg px-3 py-1.5 text-xs font-extrabold transition ${
-                    filter === name ? 'bg-swiggy-orange text-white shadow-sm' : 'text-slate-600 hover:text-slate-900'
+                    filter === name ? 'bg-swiggy-orange text-white shadow-sm' : 'text-slate-200 hover:text-white'
                   }`}
                 >
                   {name}
@@ -360,7 +397,7 @@ export default function CanteenDashboard({ session, orders, live, onRefresh }: P
               ))}
             </div>
           ) : (
-            <span className="rounded-xl border border-orange-200 bg-orange-50 px-3 py-2 text-xs font-extrabold text-swiggy-orange">
+            <span className="rounded-xl bg-swiggy-orange px-3.5 py-2 text-xs font-extrabold text-white">
               {filter}
             </span>
           )}
@@ -369,10 +406,10 @@ export default function CanteenDashboard({ session, orders, live, onRefresh }: P
             type="button"
             disabled={busyId === 'bulk-stock' || !canteenMenu.length}
             onClick={() => void handleBulkStock(allPaused)}
-            className={`rounded-xl border px-3 py-2 text-xs font-extrabold transition disabled:opacity-50 ${
+            className={`rounded-xl px-3.5 py-2 text-xs font-extrabold transition disabled:opacity-50 ${
               allPaused
-                ? 'border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
-                : 'border-amber-200 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                ? 'bg-swiggy-green text-white hover:bg-[#158a5e]'
+                : 'bg-amber-400 text-swiggy-ink hover:bg-amber-300'
             }`}
           >
             {allPaused ? 'Resume Kitchen Menu' : 'Pause Kitchen Menu'}
@@ -381,9 +418,20 @@ export default function CanteenDashboard({ session, orders, live, onRefresh }: P
           <button
             type="button"
             onClick={() => {
+              setSoundEnabled((v) => !v);
+              void requestNotificationPermission();
+            }}
+            className="rounded-xl border border-white/20 bg-white/10 px-3 py-2 text-xs font-extrabold text-white hover:bg-white/20"
+          >
+            {soundEnabled ? '🔔 Alerts On' : '🔕 Muted'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
               void Promise.all([onRefresh(), refreshMenu()]);
             }}
-            className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-extrabold text-slate-700 hover:bg-slate-50"
+            className="rounded-xl border border-white/20 bg-white/10 px-3.5 py-2 text-xs font-extrabold text-white hover:bg-white/20"
           >
             Refresh
           </button>
@@ -651,23 +699,54 @@ export default function CanteenDashboard({ session, orders, live, onRefresh }: P
                       {order.jit_state ?? 'Kitchen cooking'} · {Math.floor(order.prep_remaining_sec / 60)}:
                       {String(order.prep_remaining_sec % 60).padStart(2, '0')} remaining
                     </span>
+                    {!order.ready_for_pickup ? (
+                      <button
+                        disabled={busyId === order.id}
+                        onClick={() => void markReady(order.id)}
+                        className="rounded-lg bg-swiggy-orange px-4 py-2 text-xs font-extrabold text-white disabled:opacity-60"
+                      >
+                        Mark Ready for Pickup
+                      </button>
+                    ) : (
+                      <span className="rounded-lg bg-emerald-50 px-4 py-2 text-xs font-extrabold text-emerald-700">
+                        Ready for Pickup
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                {order.payment_status === 'PAID' && !order.canteen_confirmed && !['DELIVERED', 'CANCELLED'].includes(order.status) && (
+                  <div className="mt-4 flex flex-wrap items-center gap-2 rounded-xl border border-blue-100 bg-blue-50 p-3">
+                    <span className="text-xs font-semibold text-blue-900">Paid-first order: acknowledge food availability and the current prep estimate. Dispatch may already be underway.</span>
                     <button
                       disabled={busyId === order.id}
-                      onClick={() => void markReady(order.id)}
-                      className="rounded-lg bg-swiggy-orange px-4 py-2 text-xs font-extrabold text-white disabled:opacity-60"
+                      onClick={() => void action(order.id, 'accept')}
+                      className="rounded-lg bg-blue-800 px-3 py-2 text-[11px] font-extrabold text-white disabled:opacity-60"
                     >
-                      Mark Ready for Pickup
+                      Confirm Food &amp; Prep Estimate
                     </button>
                   </div>
                 )}
 
-                {order.status === 'PREPARING_AWAITING_RIDER' && (
+                {(order.status === 'PREPARING_AWAITING_RIDER' || order.status === 'RIDER_AT_CANTEEN') && (
                   <div className="mt-4 space-y-3 border-t border-slate-100 pt-4">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div>
-                        <div className="text-sm font-extrabold">
-                          Kitchen prep · {Math.floor(order.prep_remaining_sec / 60)}:
-                          {String(order.prep_remaining_sec % 60).padStart(2, '0')} remaining
+                        <div className="flex flex-wrap items-center gap-2 text-sm font-extrabold">
+                          <span>
+                            {order.status === 'RIDER_AT_CANTEEN' ? 'Rider at canteen · kitchen prep' : 'Kitchen prep'} · {Math.floor(order.prep_remaining_sec / 60)}:
+                            {String(order.prep_remaining_sec % 60).padStart(2, '0')} remaining
+                          </span>
+                          {!order.ready_for_pickup && order.prep_remaining_sec === 0 && (
+                            <span className="animate-pulse rounded-full bg-red-100 px-2.5 py-0.5 text-[10px] font-extrabold text-red-700">
+                              ⚠ Prep SLA Due
+                            </span>
+                          )}
+                          {!order.ready_for_pickup && order.prep_remaining_sec > 0 && order.prep_remaining_sec <= 60 && (
+                            <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-[10px] font-extrabold text-amber-800">
+                              ⚡ Due &lt; 1m
+                            </span>
+                          )}
                         </div>
                         <div className="mt-1 text-xs font-semibold text-slate-500">
                           {order.rider_name ?? 'Rider'}: {order.rider_status?.replaceAll('_', ' ') ?? 'RIDER_REQUESTED'}{' '}
@@ -675,7 +754,7 @@ export default function CanteenDashboard({ session, orders, live, onRefresh }: P
                         </div>
                       </div>
                       <div className="flex items-center gap-2">
-                        {!order.ready_for_pickup && (
+                        {!order.ready_for_pickup && order.prep_remaining_sec > 0 && (
                           <button
                             disabled={busyId === order.id}
                             onClick={() => void markReady(order.id)}
@@ -721,6 +800,11 @@ export default function CanteenDashboard({ session, orders, live, onRefresh }: P
                         Cancel before handover
                       </button>
                     </div>
+                  </div>
+                )}
+                {order.status === 'FOOD_RECEIVED' && (
+                  <div className="mt-4 rounded-xl bg-emerald-50 p-3 text-xs font-extrabold text-emerald-900">
+                    Food handed to {order.rider_name ?? 'the rider'} · en route to {order.destination}
                   </div>
                 )}
 
@@ -1032,15 +1116,7 @@ export default function CanteenDashboard({ session, orders, live, onRefresh }: P
                     ) : (
                       <div className="flex flex-wrap items-center justify-between gap-3">
                         <div className="flex items-center gap-3">
-                          <span className="grid h-10 w-10 place-items-center rounded-xl bg-orange-50 text-lg">
-                            {item.category === 'Drinks'
-                              ? '🍋'
-                              : item.category === 'Meals'
-                                ? '🍛'
-                                : item.category === 'Rolls'
-                                  ? '🌯'
-                                  : '🥪'}
-                          </span>
+                          <FoodArtwork name={item.name} category={item.category} className="h-12 w-14 shrink-0" />
                           <div>
                             <div className="flex flex-wrap items-center gap-2">
                               <span className="text-sm font-extrabold text-slate-900">{item.name}</span>
@@ -1193,6 +1269,7 @@ export default function CanteenDashboard({ session, orders, live, onRefresh }: P
           </section>
         </div>
       )}
+      <ToastStack items={toasts} onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))} />
     </div>
   );
 }

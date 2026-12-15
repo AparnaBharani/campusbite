@@ -23,6 +23,8 @@ CampusBite is a campus-first food ordering and delivery application for the Amri
 
 ## Run locally
 
+There are two separate apps in this repository. For the Campus Connect order-to-delivery flow, run `start.bat` from the repository root; it starts the FastAPI backend on port `8000` and the React/Vite frontend on port `5173`. Root `npm start` starts the separate legacy Express app on port `3000` and serves `public/`; it does not run the Campus Connect React/FastAPI demo.
+
 ```powershell
 Copy-Item .env.example .env
 $secret = node -p "require('node:crypto').randomBytes(32).toString('hex')"
@@ -44,8 +46,10 @@ The sample `.env.example` provisions `admin@campus.demo`, `rider@campus.demo`, a
 To run the fully containerized version instead, build the app image and start all services:
 
 ```powershell
-docker compose up --build
+docker compose up -d --build
 ```
+
+Compose builds the app locally by default, so startup does not depend on a Docker Hub image existing. To run a published image, set `CAMPUSBITE_IMAGE` in `.env` to its exact registry/repository/tag and use `docker compose pull app` followed by `docker compose up -d --no-build`.
 
 Use `npm run dev` instead of `npm start` for automatic server restarts during development. Never commit `.env`.
 
