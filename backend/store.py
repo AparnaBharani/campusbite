@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
 
@@ -14,6 +15,40 @@ from models import OrderStatus, Role
 from parity import DEFAULT_COUPONS, DEFAULT_WALLET_BALANCE, enrich_menu_item
 
 log = logging.getLogger("campusbite.store")
+IST = ZoneInfo("Asia/Kolkata")
+MAX_STUDENT_ORDERS_PER_DAY = 2
+MAX_RIDER_ORDERS_PER_DAY = 15
+WEEKLY_BADGE_TARGET = 100
+MONTHLY_BADGE_TARGET = 300
+
+
+def ist_today_date() -> date:
+    return datetime.now(IST).date()
+
+
+def parse_iso_to_ist_date(value: Any) -> date | None:
+    if value is None:
+        return None
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+        return dt.astimezone(IST).date()
+    text = str(value).strip()
+    if not text:
+        return None
+    if len(text) == 10 and text[4] == "-" and text[7] == "-":
+        try:
+            return date.fromisoformat(text)
+        except ValueError:
+            return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(IST).date()
+    except ValueError:
+        return None
 
 
 def _now_iso() -> str:
@@ -41,6 +76,15 @@ def _serialize_order_item(row: dict[str, Any]) -> dict[str, Any]:
 def _serialize_order_row(row: dict[str, Any], items: list[dict[str, Any]]) -> dict[str, Any]:
     created_at = row["created_at"].isoformat() if hasattr(row["created_at"], "isoformat") else str(row["created_at"])
     updated_at = row["updated_at"].isoformat() if hasattr(row["updated_at"], "isoformat") else str(row["updated_at"])
+    raw_delivered = row.get("delivered_at")
+    raw_sched_date = row.get("scheduled_date")
+    raw_sched_for = row.get("scheduled_for")
+    created_ist = parse_iso_to_ist_date(created_at)
+    sched_date_str = (
+        raw_sched_date.isoformat()
+        if hasattr(raw_sched_date, "isoformat")
+        else (str(raw_sched_date) if raw_sched_date else (created_ist.isoformat() if created_ist else None))
+    )
     total_val = int(row["total"])
     return {
         "id": row["id"],
@@ -103,6 +147,9 @@ def _serialize_order_row(row: dict[str, Any], items: list[dict[str, Any]]) -> di
         "remaining_meters": 0,
         "pickup_remaining_meters": 0,
         "road_distance_m": row.get("road_distance_m", 0),
+        "delivered_at": raw_delivered.isoformat() if hasattr(raw_delivered, "isoformat") else (str(raw_delivered) if raw_delivered else None),
+        "scheduled_date": sched_date_str,
+        "scheduled_for": raw_sched_for.isoformat() if hasattr(raw_sched_for, "isoformat") else (str(raw_sched_for) if raw_sched_for else None),
         "created_at": created_at,
         "updated_at": updated_at,
     }
@@ -110,7 +157,11 @@ def _serialize_order_row(row: dict[str, Any], items: list[dict[str, Any]]) -> di
 
 def db_load_menu() -> list[dict[str, Any]]:
     if not is_db_enabled():
-        return [enrich_menu_item(dict(item)) for item in DEFAULT_MENU]
+        return [
+            enrich_menu_item(dict(item))
+            for item in DEFAULT_MENU
+            if not (item.get("canteen") == "MBA Canteen" and not item.get("vegetarian", True))
+        ]
     prep_by_id = {item["id"]: item["prep_minutes"] for item in DEFAULT_MENU}
     with get_conn() as conn:
         rows = conn.execute(
@@ -124,6 +175,7 @@ def db_load_menu() -> list[dict[str, Any]]:
                    COALESCE(rating_count, 24) AS rating_count
             FROM menu_items
             WHERE COALESCE(archived, FALSE) = FALSE
+              AND NOT (canteen = 'MBA Canteen' AND vegetarian = FALSE)
             ORDER BY id
             """
         ).fetchall()
@@ -248,6 +300,12 @@ def db_insert_order(order: dict[str, Any]) -> None:
     from psycopg import errors
     from psycopg.types.json import Jsonb
 
+    payload = {
+        **order,
+        "delivered_at": order.get("delivered_at"),
+        "scheduled_date": order.get("scheduled_date") or ist_today_date().isoformat(),
+        "scheduled_for": order.get("scheduled_for"),
+    }
     with get_conn() as conn:
         try:
             conn.execute(
@@ -262,7 +320,8 @@ def db_insert_order(order: dict[str, Any]) -> None:
                     ready_for_pickup, batch_id, batch_size, batched_with, delivery_slot,
                     cooking_instructions, delivery_instructions, no_contact_delivery, coupon_code,
                     discount_amount, packaging_fee, gst_amount, delivery_fee, rider_tip, wallet_used,
-                    grand_total, payment_channel, refund_status, refund_amount
+                    grand_total, payment_channel, refund_status, refund_amount,
+                    delivered_at, scheduled_date, scheduled_for
                 ) VALUES (
                     %(id)s, %(student)s, %(canteen)s, %(destination)s, %(total)s, %(subtotal)s,
                     %(is_preorder)s, %(preorder_slot)s, %(status)s, %(cancel_reason)s,
@@ -273,10 +332,11 @@ def db_insert_order(order: dict[str, Any]) -> None:
                     %(ready_for_pickup)s, %(batch_id)s, %(batch_size)s, %(batched_with)s, %(delivery_slot)s,
                     %(cooking_instructions)s, %(delivery_instructions)s, %(no_contact_delivery)s, %(coupon_code)s,
                     %(discount_amount)s, %(packaging_fee)s, %(gst_amount)s, %(delivery_fee)s, %(rider_tip)s, %(wallet_used)s,
-                    %(grand_total)s, %(payment_channel)s, %(refund_status)s, %(refund_amount)s
+                    %(grand_total)s, %(payment_channel)s, %(refund_status)s, %(refund_amount)s,
+                    %(delivered_at)s, %(scheduled_date)s, %(scheduled_for)s
                 )
                 """,
-                order,
+                payload,
             )
             for idx, item in enumerate(order["items"]):
                 addons = list(item.get("addons") or [])
@@ -309,6 +369,12 @@ def db_update_order(order: dict[str, Any], *, event: dict[str, Any] | None = Non
         return
     from psycopg import errors
 
+    payload = {
+        **order,
+        "delivered_at": order.get("delivered_at"),
+        "scheduled_date": order.get("scheduled_date"),
+        "scheduled_for": order.get("scheduled_for"),
+    }
     with get_conn() as conn:
         try:
             conn.execute(
@@ -346,10 +412,13 @@ def db_update_order(order: dict[str, Any], *, event: dict[str, Any] | None = Non
                     payment_channel = %(payment_channel)s,
                     refund_status = %(refund_status)s,
                     refund_amount = %(refund_amount)s,
+                    delivered_at = COALESCE(%(delivered_at)s, delivered_at),
+                    scheduled_date = COALESCE(%(scheduled_date)s, scheduled_date),
+                    scheduled_for = COALESCE(%(scheduled_for)s, scheduled_for),
                     updated_at = now()
                 WHERE id = %(id)s
                 """,
-                order,
+                payload,
             )
             if order.get("rider_id"):
                 if order["status"] in (OrderStatus.DELIVERED.value, OrderStatus.CANCELLED.value):
@@ -1006,3 +1075,288 @@ def store_resolve_support_ticket(ticket_id: str, *, status: str, resolution_note
     if credit_delta > 0:
         store_adjust_wallet(tkt["student"], credit_delta, f"Support refund ({ticket_id})", order_id=tkt.get("order_id"))
     return {**dict(row), "created_at": row["created_at"].isoformat(), "updated_at": row["updated_at"].isoformat()}
+
+
+def store_count_student_orders_today(
+    student: str,
+    *,
+    mem_orders: dict[str, dict[str, Any]] | None = None,
+    target_date: date | None = None,
+) -> int:
+    today = target_date or ist_today_date()
+    if not is_db_enabled():
+        source = mem_orders or {}
+        return sum(
+            1
+            for o in source.values()
+            if o.get("student") == student
+            and o.get("status") != OrderStatus.CANCELLED.value
+            and parse_iso_to_ist_date(o.get("created_at")) == today
+        )
+    with get_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT COUNT(*) AS cnt
+            FROM orders
+            WHERE student = %s
+              AND status <> 'CANCELLED'
+              AND (created_at AT TIME ZONE 'Asia/Kolkata')::date = %s
+            """,
+            (student, today),
+        ).fetchone()
+    return int(row["cnt"] if row else 0)
+
+
+def store_get_all_riders_daily_counts(
+    *,
+    mem_orders: dict[str, dict[str, Any]] | None = None,
+    target_date: date | None = None,
+) -> dict[str, int]:
+    today = target_date or ist_today_date()
+    counts: dict[str, int] = {rid: 0 for rid, _ in DEFAULT_RIDERS}
+    if not is_db_enabled():
+        for o in (mem_orders or {}).values():
+            rid = o.get("rider_id")
+            if rid and o.get("status") == OrderStatus.DELIVERED.value:
+                del_date = parse_iso_to_ist_date(o.get("delivered_at") or o.get("updated_at"))
+                if del_date == today:
+                    counts[rid] = counts.get(rid, 0) + 1
+        return counts
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT rider_id, COUNT(*) AS cnt
+            FROM orders
+            WHERE status = 'DELIVERED'
+              AND rider_id IS NOT NULL
+              AND (COALESCE(delivered_at, updated_at) AT TIME ZONE 'Asia/Kolkata')::date = %s
+            GROUP BY rider_id
+            """,
+            (today,),
+        ).fetchall()
+    for row in rows:
+        counts[row["rider_id"]] = int(row["cnt"])
+    return counts
+
+
+def _build_rider_badges(week_count: int, month_count: int) -> list[dict[str, Any]]:
+    return [
+        {
+            "id": "weekly_century",
+            "title": "100+ Weekly Sprinter",
+            "description": f"Cross {WEEKLY_BADGE_TARGET} completed deliveries in 7 days",
+            "target": WEEKLY_BADGE_TARGET,
+            "current": week_count,
+            "unlocked": week_count >= WEEKLY_BADGE_TARGET,
+            "motivation": (
+                f"Badge unlocked with {week_count} deliveries this week!"
+                if week_count >= WEEKLY_BADGE_TARGET
+                else f"Great hustle! {max(0, WEEKLY_BADGE_TARGET - week_count)} more order(s) this week to unlock 100+ badge."
+            ),
+        },
+        {
+            "id": "monthly_legend",
+            "title": "300+ Monthly Campus Legend",
+            "description": f"Cross {MONTHLY_BADGE_TARGET} completed deliveries in 30 days",
+            "target": MONTHLY_BADGE_TARGET,
+            "current": month_count,
+            "unlocked": month_count >= MONTHLY_BADGE_TARGET,
+            "motivation": (
+                f"Monthly Legend earned with {month_count} deliveries!"
+                if month_count >= MONTHLY_BADGE_TARGET
+                else f"Keep rolling! {max(0, MONTHLY_BADGE_TARGET - month_count)} more order(s) in 30 days to unlock 300+ badge."
+            ),
+        },
+    ]
+
+
+def store_get_rider_stats(
+    rider_id: str,
+    *,
+    mem_orders: dict[str, dict[str, Any]] | None = None,
+    selected_date: str | None = None,
+) -> dict[str, Any]:
+    today = ist_today_date()
+    sel_date = parse_iso_to_ist_date(selected_date) if selected_date else today
+    sel_date = sel_date or today
+    week_start = today - timedelta(days=6)
+    month_start = today - timedelta(days=29)
+
+    delivered_rows: list[dict[str, Any]] = []
+    active_count = 0
+    if not is_db_enabled():
+        for o in (mem_orders or {}).values():
+            if o.get("rider_id") != rider_id:
+                continue
+            if o.get("status") == OrderStatus.DELIVERED.value:
+                delivered_rows.append(o)
+            elif o.get("status") != OrderStatus.CANCELLED.value:
+                active_count += 1
+        delivered_rows.sort(
+            key=lambda x: str(x.get("delivered_at") or x.get("updated_at") or ""),
+            reverse=True,
+        )
+    else:
+        with get_conn() as conn:
+            active_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM orders WHERE rider_id = %s AND status NOT IN ('DELIVERED', 'CANCELLED')",
+                (rider_id,),
+            ).fetchone()
+            active_count = int(active_row["cnt"] if active_row else 0)
+            rows = conn.execute(
+                """
+                SELECT * FROM orders
+                WHERE rider_id = %s AND status = 'DELIVERED'
+                ORDER BY COALESCE(delivered_at, updated_at) DESC
+                LIMIT 500
+                """,
+                (rider_id,),
+            ).fetchall()
+            order_ids = [r["id"] for r in rows]
+            items_by_order: dict[str, list[dict[str, Any]]] = {}
+            if order_ids:
+                item_rows = conn.execute(
+                    "SELECT order_id, item_id, name, quantity, unit_price, vegetarian, variant_label, addons_json FROM order_items WHERE order_id = ANY(%s)",
+                    (order_ids,),
+                ).fetchall()
+                for item in item_rows:
+                    items_by_order.setdefault(item["order_id"], []).append(_serialize_order_item(item))
+            delivered_rows = [_serialize_order_row(r, items_by_order.get(r["id"], [])) for r in rows]
+
+    today_count = 0
+    selected_date_count = 0
+    week_count = 0
+    month_count = 0
+    history: list[dict[str, Any]] = []
+    for o in delivered_rows:
+        d_ist = parse_iso_to_ist_date(o.get("delivered_at") or o.get("updated_at"))
+        if d_ist == today:
+            today_count += 1
+        if d_ist == sel_date:
+            selected_date_count += 1
+        if d_ist and week_start <= d_ist <= today:
+            week_count += 1
+        if d_ist and month_start <= d_ist <= today:
+            month_count += 1
+        items = o.get("items") or []
+        summary = ", ".join(f"{it.get('quantity', 1)}x {it.get('name', 'Item')}" for it in items[:4])
+        history.append(
+            {
+                "order_id": o["id"],
+                "canteen": o["canteen"],
+                "destination": o["destination"],
+                "student": o["student"],
+                "grand_total": int(o.get("grand_total") or o.get("total") or 0),
+                "rider_tip": int(o.get("rider_tip") or 0),
+                "items_summary": summary or "Campus Order",
+                "delivered_at": o.get("delivered_at") or o.get("updated_at"),
+                "created_at": o.get("created_at"),
+                "delivered_date": d_ist.isoformat() if d_ist else today.isoformat(),
+                "scheduled_date": o.get("scheduled_date"),
+            }
+        )
+
+    rider_name = next((name for rid, name in DEFAULT_RIDERS if rid == rider_id), rider_id)
+    badges = _build_rider_badges(week_count, month_count)
+    return {
+        "rider_id": rider_id,
+        "rider_name": rider_name,
+        "today_date": today.isoformat(),
+        "selected_date": sel_date.isoformat(),
+        "today_count": today_count,
+        "selected_date_count": selected_date_count,
+        "daily_cap": MAX_RIDER_ORDERS_PER_DAY,
+        "remaining_today": max(0, MAX_RIDER_ORDERS_PER_DAY - today_count),
+        "active_count": active_count,
+        "week_count": week_count,
+        "month_count": month_count,
+        "lifetime_count": len(delivered_rows),
+        "badges": badges,
+        "history": history[:100],
+    }
+
+
+def store_fetch_calendar_orders(
+    account: Account,
+    *,
+    target_date: str | None = None,
+    mem_orders: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    today = ist_today_date()
+    sel_date = (parse_iso_to_ist_date(target_date) if target_date else today) or today
+    sel_str = sel_date.isoformat()
+
+    merged_by_id: dict[str, dict[str, Any]] = {}
+    if is_db_enabled():
+        where_sql = "TRUE"
+        params: tuple[Any, ...] = ()
+        if account.role == Role.STUDENT:
+            where_sql = "student = %s"
+            params = (account.credential,)
+        elif account.role == Role.CANTEEN:
+            where_sql = "canteen = ANY(%s)"
+            params = (list(account.canteens),)
+        elif account.role == Role.RIDER:
+            where_sql = "rider_id = %s"
+            params = (account.rider_id or "",)
+        with get_conn() as conn:
+            order_rows = conn.execute(
+                f"SELECT * FROM orders WHERE {where_sql} ORDER BY COALESCE(scheduled_date, (created_at AT TIME ZONE 'Asia/Kolkata')::date) DESC, created_at DESC LIMIT 400",
+                params,
+            ).fetchall()
+            order_ids = [r["id"] for r in order_rows]
+            items_by_order: dict[str, list[dict[str, Any]]] = {}
+            if order_ids:
+                item_rows = conn.execute(
+                    "SELECT order_id, item_id, name, quantity, unit_price, vegetarian, variant_label, addons_json FROM order_items WHERE order_id = ANY(%s)",
+                    (order_ids,),
+                ).fetchall()
+                for item in item_rows:
+                    items_by_order.setdefault(item["order_id"], []).append(_serialize_order_item(item))
+            for row in order_rows:
+                merged_by_id[row["id"]] = _serialize_order_row(row, items_by_order.get(row["id"], []))
+
+    for oid, o in (mem_orders or {}).items():
+        if account.role == Role.STUDENT and o.get("student") != account.credential:
+            continue
+        if account.role == Role.CANTEEN and o.get("canteen") not in account.canteens:
+            continue
+        if account.role == Role.RIDER and o.get("rider_id") != account.rider_id:
+            continue
+        merged_by_id[oid] = dict(o)
+
+    counts_by_date: dict[str, dict[str, int]] = {}
+    day_orders: list[dict[str, Any]] = []
+    for o in merged_by_id.values():
+        eff_date = (
+            parse_iso_to_ist_date(o.get("scheduled_date"))
+            or parse_iso_to_ist_date(o.get("created_at"))
+            or today
+        ).isoformat()
+        bucket = counts_by_date.setdefault(
+            eff_date,
+            {"total": 0, "preorder": 0, "delivered": 0, "cancelled": 0, "active": 0},
+        )
+        bucket["total"] += 1
+        if o.get("is_preorder"):
+            bucket["preorder"] += 1
+        st = o.get("status")
+        if st == OrderStatus.DELIVERED.value:
+            bucket["delivered"] += 1
+        elif st == OrderStatus.CANCELLED.value:
+            bucket["cancelled"] += 1
+        else:
+            bucket["active"] += 1
+        if eff_date == sel_str:
+            view = dict(o)
+            if account.role != Role.STUDENT or account.credential != view.get("student"):
+                view.pop("otp", None)
+            day_orders.append(view)
+
+    day_orders.sort(key=lambda x: str(x.get("scheduled_for") or x.get("created_at") or ""), reverse=True)
+    return {
+        "selected_date": sel_str,
+        "today_date": today.isoformat(),
+        "counts_by_date": counts_by_date,
+        "orders": day_orders,
+    }

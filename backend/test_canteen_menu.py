@@ -134,7 +134,8 @@ class CanteenMenuTests(unittest.IsolatedAsyncioTestCase):
         nonveg_items = await main.get_menu(vegetarian=False)
         self.assertTrue(all(item["vegetarian"] is True for item in veg_items))
         self.assertTrue(all(item["vegetarian"] is False for item in nonveg_items))
-        self.assertGreaterEqual(len(nonveg_items), 6)
+        self.assertEqual(len(nonveg_items), 4)
+        self.assertFalse(any(i["canteen"] == "MBA Canteen" and not i["vegetarian"] for i in await main.get_menu()))
 
         budget_sorted = await main.get_menu(canteen="Main Canteen", max_price=80, sort_by="price_asc")
         self.assertTrue(all(item["price"] <= 80 for item in budget_sorted))

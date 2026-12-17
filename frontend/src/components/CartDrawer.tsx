@@ -1,5 +1,5 @@
 import { useMemo } from 'react';
-import type { BillPreview, CartLine, Coupon, FleetUtilization, ProfileSummary } from '../types';
+import type { BillPreview, CartLine, Coupon, FleetUtilization, ProfileSummary, RouteEtaResponse } from '../types';
 import { groupDestinations } from './LocationModal';
 import { VegBadge } from './SwiggyBrand';
 
@@ -31,12 +31,19 @@ interface CartPanelProps {
   preorderSlot: string;
   activeOrdersCount: number;
   maxConcurrentOrders: number;
+  ordersTodayCount?: number;
+  dailyOrderLimit?: number;
+  scheduledDate: string;
+  scheduledTime: string;
+  routeEta?: RouteEtaResponse | null;
   busy: boolean;
   onChangeDestination: (dest: string) => void;
   onOpenLocationModal: () => void;
   onChangeDeliverySlot: (slot: string) => void;
   onChangeIsPreorder: (val: boolean) => void;
   onChangePreorderSlot: (slot: string) => void;
+  onChangeScheduledDate: (dateStr: string) => void;
+  onChangeScheduledTime: (timeStr: string) => void;
   onUpdateLineQty: (key: string, delta: number) => void;
   onChangeCouponInput: (val: string) => void;
   onApplyCoupon: (code: string | null) => void;
@@ -61,9 +68,10 @@ export function CartPanel(props: CartPanelProps) {
     profile, cookingInstructions, deliveryInstructions, noContact, riderTip, useWallet,
     paymentChannel, selectedUpiOption, customUpiId, utilization, deliverySlot,
     preorderMinSubtotal, preorderSlots, isPreorder, preorderSlot,
-    activeOrdersCount, maxConcurrentOrders, busy,
+    activeOrdersCount, maxConcurrentOrders, ordersTodayCount = 0, dailyOrderLimit = 2,
+    scheduledDate, scheduledTime, routeEta, busy,
     onChangeDestination, onOpenLocationModal, onChangeDeliverySlot,
-    onChangeIsPreorder, onChangePreorderSlot, onUpdateLineQty,
+    onChangeIsPreorder, onChangePreorderSlot, onChangeScheduledDate, onChangeScheduledTime, onUpdateLineQty,
     onChangeCouponInput, onApplyCoupon, onToggleCampusOne, onChangeCookingInstructions,
     onChangeDeliveryInstructions, onChangeNoContact, onChangeRiderTip, onChangeUseWallet,
     onChangePaymentChannel, onChangeSelectedUpiOption, onChangeCustomUpiId,
@@ -74,8 +82,16 @@ export function CartPanel(props: CartPanelProps) {
   const totalCount = lines.reduce((sum, l) => sum + l.quantity, 0);
   const preorderUnlocked = bill.subtotal > preorderMinSubtotal;
   const atMaxConcurrent = activeOrdersCount >= maxConcurrentOrders;
+  const atDailyLimit = ordersTodayCount >= dailyOrderLimit;
   const walletBalance = profile?.wallet_balance ?? 150;
   const isCampusOne = Boolean(profile?.campus_one_member);
+  const todayIst = useMemo(() => {
+    try {
+      return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+    } catch {
+      return new Date().toISOString().slice(0, 10);
+    }
+  }, []);
 
   const primaryCtaLabel = () => {
     if (busy) return 'Processing order…';
@@ -94,10 +110,26 @@ export function CartPanel(props: CartPanelProps) {
           <h2 className="font-display text-base font-extrabold text-swiggy-ink">Your Cart</h2>
           <p className="text-[11px] font-semibold text-swiggy-slate">{canteen}</p>
         </div>
-        <span className="rounded-full bg-orange-50 px-3 py-1 text-[11px] font-extrabold text-swiggy-orange">
-          {totalCount} {totalCount === 1 ? 'item' : 'items'}
-        </span>
+        <div className="flex items-center gap-1.5">
+          <span className={`rounded-full px-2.5 py-1 text-[10px] font-extrabold ${
+            atDailyLimit ? 'bg-red-100 text-red-700' : 'bg-slate-100 text-swiggy-charcoal'
+          }`}>
+            {ordersTodayCount}/{dailyOrderLimit} today
+          </span>
+          <span className="rounded-full bg-orange-50 px-3 py-1 text-[11px] font-extrabold text-swiggy-orange">
+            {totalCount} {totalCount === 1 ? 'item' : 'items'}
+          </span>
+        </div>
       </div>
+
+      {routeEta && (
+        <div className="flex items-center justify-between rounded-xl border border-slate-200/80 bg-slate-50 px-3 py-2 text-[11px] font-bold text-swiggy-charcoal">
+          <span>🛵 Route: {Math.round(routeEta.distance_m)} m · ~{Math.max(1, Math.round(routeEta.travel_min))}m ride</span>
+          {routeEta.canteen_queue_delay_min > 0 && (
+            <span className="text-amber-700">+{routeEta.canteen_queue_delay_min}m queue</span>
+          )}
+        </div>
+      )}
 
       {/* Campus One Membership Card */}
       <div className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-2.5 text-xs ${
@@ -348,6 +380,27 @@ export function CartPanel(props: CartPanelProps) {
             ))}
           </select>
         )}
+        <div className="mt-2.5 grid grid-cols-2 gap-2 border-t border-slate-200/70 pt-2.5">
+          <label className="text-[10px] font-bold text-swiggy-slate">
+            Calendar Date
+            <input
+              type="date"
+              min={todayIst}
+              value={scheduledDate}
+              onChange={(e) => onChangeScheduledDate(e.target.value || todayIst)}
+              className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-bold text-swiggy-ink outline-none focus:border-swiggy-orange"
+            />
+          </label>
+          <label className="text-[10px] font-bold text-swiggy-slate">
+            Preferred Time (optional)
+            <input
+              type="time"
+              value={scheduledTime}
+              onChange={(e) => onChangeScheduledTime(e.target.value)}
+              className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-bold text-swiggy-ink outline-none focus:border-swiggy-orange"
+            />
+          </label>
+        </div>
       </div>
 
       {/* Swiggy Bill Details */}
@@ -418,7 +471,11 @@ export function CartPanel(props: CartPanelProps) {
         </button>
       </div>
 
-      {atMaxConcurrent ? (
+      {atDailyLimit ? (
+        <div className="rounded-xl border border-red-200 bg-red-50 p-3 text-xs font-bold text-red-800">
+          Daily limit reached: students can place up to {dailyOrderLimit} orders per day ({ordersTodayCount}/{dailyOrderLimit} placed today).
+        </div>
+      ) : atMaxConcurrent ? (
         <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs font-bold text-amber-950">
           Max {maxConcurrentOrders} concurrent active orders reached ({activeOrdersCount} active). Complete or cancel an active order before placing another.
         </div>

@@ -12,6 +12,7 @@ import {
 } from '../api';
 import { notifyBrowser, playNotificationChime, requestNotificationPermission } from '../notifications';
 import type { CancelReason, LiveSnapshot, MenuItem, Order, OrderReview, Session } from '../types';
+import CampusCalendarWidget from './CampusCalendarWidget';
 import { FoodArtwork } from './FoodArtwork';
 import ToastStack, { type ToastItem } from './ToastStack';
 
@@ -25,13 +26,14 @@ interface Props {
 const reasons: CancelReason[] = ['Food Over', 'Bad Weather - Cannot Deliver', 'Delivery Partner Unavailable'];
 const canteenNames = ['Main Canteen', 'IT Canteen', 'MBA Canteen'];
 const categories = ['Meals', 'Snacks', 'Rolls', 'Drinks', 'Combos'];
-type TabKey = 'orders' | 'menu' | 'insights';
+type TabKey = 'orders' | 'menu' | 'insights' | 'calendar';
 type OrderFilter = 'all' | 'action' | 'kitchen' | 'completed';
 type StockFilter = 'all' | 'in_stock' | 'sold_out';
 
 export default function CanteenDashboard({ session, orders, live, onRefresh }: Props) {
   const managedCanteens = session.canteens.length ? session.canteens : canteenNames;
   const [filter, setFilter] = useState(managedCanteens[0] ?? canteenNames[0]);
+  const isMbaPureVeg = filter === 'MBA Canteen';
   const [tab, setTab] = useState<TabKey>('orders');
   const [orderFilter, setOrderFilter] = useState<OrderFilter>('all');
   const [reason, setReason] = useState<CancelReason>(reasons[0]);
@@ -261,7 +263,7 @@ export default function CanteenDashboard({ session, orders, live, onRefresh }: P
         name: newName.trim(),
         price: Math.round(parsedPrice),
         category: newCategory,
-        vegetarian: newVeg,
+        vegetarian: isMbaPureVeg ? true : newVeg,
         prep_minutes: Math.min(30, Math.max(1, Math.round(parsedPrep || 5))),
         available: newAvailable,
       });
@@ -303,7 +305,7 @@ export default function CanteenDashboard({ session, orders, live, onRefresh }: P
         price: Math.round(parsedPrice),
         category: editCategory,
         prep_minutes: Math.min(30, Math.max(1, Math.round(parsedPrep || 5))),
-        vegetarian: editVeg,
+        vegetarian: isMbaPureVeg ? true : editVeg,
       });
       setMenu((prev) => prev.map((entry) => (entry.id === itemId ? updated : entry)));
       setEditingId(null);
@@ -513,7 +515,21 @@ export default function CanteenDashboard({ session, orders, live, onRefresh }: P
           >
             Sales &amp; Prep Insights
           </button>
+          <button
+            type="button"
+            onClick={() => setTab('calendar')}
+            className={`rounded-xl px-4 py-2 text-xs font-extrabold transition ${
+              tab === 'calendar' ? 'bg-slate-900 text-white' : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+            }`}
+          >
+            Order Calendar
+          </button>
         </div>
+        {isMbaPureVeg && (
+          <span className="rounded-full bg-emerald-50 px-3 py-1 text-[11px] font-extrabold text-emerald-700 border border-emerald-200">
+            🌿 100% Pure Veg Canteen
+          </span>
+        )}
       </div>
 
       {/* TAB 1: LIVE ORDERS */}
@@ -984,8 +1000,13 @@ export default function CanteenDashboard({ session, orders, live, onRefresh }: P
               <div className="flex flex-col justify-end gap-2">
                 <div className="flex items-center gap-3 text-[11px] font-bold text-slate-700">
                   <label className="flex items-center gap-1">
-                    <input type="checkbox" checked={newVeg} onChange={(e) => setNewVeg(e.target.checked)} />
-                    Veg
+                    <input
+                      type="checkbox"
+                      checked={isMbaPureVeg ? true : newVeg}
+                      disabled={isMbaPureVeg}
+                      onChange={(e) => setNewVeg(e.target.checked)}
+                    />
+                    {isMbaPureVeg ? 'Pure Veg Only' : 'Veg'}
                   </label>
                   <label className="flex items-center gap-1">
                     <input type="checkbox" checked={newAvailable} onChange={(e) => setNewAvailable(e.target.checked)} />
@@ -1118,10 +1139,11 @@ export default function CanteenDashboard({ session, orders, live, onRefresh }: P
                           <label className="flex items-center gap-1.5 text-[11px] font-bold text-slate-700">
                             <input
                               type="checkbox"
-                              checked={editVeg}
+                              checked={isMbaPureVeg ? true : editVeg}
+                              disabled={isMbaPureVeg}
                               onChange={(e) => setEditVeg(e.target.checked)}
                             />
-                            Vegetarian
+                            {isMbaPureVeg ? 'Pure Veg Only' : 'Vegetarian'}
                           </label>
                           <div className="flex gap-2">
                             <button
@@ -1330,6 +1352,13 @@ export default function CanteenDashboard({ session, orders, live, onRefresh }: P
             )}
           </section>
         </div>
+      )}
+      {tab === 'calendar' && (
+        <CampusCalendarWidget
+          token={session.token}
+          title={`${filter} Order Calendar & Schedule`}
+          ordersSignal={orders.length}
+        />
       )}
       <ToastStack items={toasts} onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))} />
     </div>

@@ -95,6 +95,8 @@ class CreateOrderRequest(BaseModel):
     delivery_slot: str | None = Field(default=None, max_length=64)
     is_preorder: bool = False
     preorder_slot: str | None = Field(default=None, max_length=64)
+    scheduled_date: str | None = Field(default=None, max_length=16)
+    scheduled_for: str | None = Field(default=None, max_length=64)
     cooking_instructions: str | None = Field(default=None, max_length=200)
     delivery_instructions: str | None = Field(default=None, max_length=200)
     no_contact_delivery: bool = False
@@ -334,6 +336,9 @@ class Order(BaseModel):
     pickup_remaining_meters: int = 0
     road_distance_m: int = 0
     review: dict | None = None
+    delivered_at: str | None = None
+    scheduled_date: str | None = None
+    scheduled_for: str | None = None
     created_at: str
     updated_at: str
 
