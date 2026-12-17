@@ -4,6 +4,7 @@ import {
   autoAssignDispatch,
   getAdminStats,
   getDispatchState,
+  getRiderStats,
   listSupportTickets,
   manualAssignDispatch,
   markOrderReady,
@@ -13,7 +14,8 @@ import {
   simulatePeakBurst,
   simulateRiderDrop,
 } from '../api';
-import type { AdminStats, CampusGeoJSON, CancelReason, DispatchState, LiveSnapshot, Order, Session, SupportTicket } from '../types';
+import type { AdminStats, CampusGeoJSON, CancelReason, DispatchState, LiveSnapshot, Order, RiderStats, Session, SupportTicket } from '../types';
+import CampusCalendarWidget from './CampusCalendarWidget';
 import LazyCampus3DMap from './LazyCampus3DMap';
 
 interface Props { session: Session; orders: Order[]; campus: CampusGeoJSON | null; live: LiveSnapshot | null; onRefresh: () => Promise<void> }
@@ -40,6 +42,8 @@ export default function AdminDashboard({ session, orders, campus, live, onRefres
   const [ticketNoteById, setTicketNoteById] = useState<Record<string, string>>({});
   const [forceJit, setForceJit] = useState(false);
   const [logOpen, setLogOpen] = useState(true);
+  const [focusedRiderId, setFocusedRiderId] = useState<string | null>(null);
+  const [inspectedRiderStats, setInspectedRiderStats] = useState<RiderStats | null>(null);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const [busyId, setBusyId] = useState('');
@@ -285,8 +289,29 @@ export default function AdminDashboard({ session, orders, campus, live, onRefres
       <div className="grid grid-cols-2 gap-3 md:grid-cols-3 lg:grid-cols-5">
         {(dispatch?.riders ?? []).map((dr) => {
           const liveRider = live?.riders.find((item) => item.id === dr.id);
+          const isFocused = focusedRiderId === dr.id;
+          const cap = dr.daily_cap ?? dispatch?.daily_cap ?? 15;
+          const unlocked = (dr.badges ?? []).filter((b) => b.unlocked);
           return (
-            <div key={dr.id} className={`rounded-2xl border p-4 shadow-card ${dr.available ? 'border-slate-100 bg-white' : 'border-red-200 bg-red-50/70'}`}>
+            <div
+              key={dr.id}
+              onClick={() => {
+                const next = isFocused ? null : dr.id;
+                setFocusedRiderId(next);
+                if (next) {
+                  void getRiderStats(session.token, next).then(setInspectedRiderStats).catch(() => {});
+                } else {
+                  setInspectedRiderStats(null);
+                }
+              }}
+              className={`cursor-pointer rounded-2xl border p-4 shadow-card transition ${
+                isFocused
+                  ? 'border-swiggy-orange ring-2 ring-swiggy-orange/40 bg-orange-50/40'
+                  : dr.available
+                    ? 'border-slate-100 bg-white hover:border-orange-200'
+                    : 'border-red-200 bg-red-50/70'
+              }`}
+            >
               <div className="flex items-center justify-between">
                 <span className="text-xs font-extrabold">🛵 {dr.name} ({dr.id})</span>
                 <span className={`h-2.5 w-2.5 rounded-full ${!dr.available ? 'bg-red-600' : dr.active_orders.length ? 'bg-swiggy-orange' : 'bg-emerald-500'}`} />
@@ -295,15 +320,30 @@ export default function AdminDashboard({ session, orders, campus, live, onRefres
                 {dr.available ? (liveRider?.status?.replaceAll('_', ' ') ?? 'AVAILABLE') : 'DROPPED / UNAVAILABLE'}
               </div>
               <div className="mt-1 text-[10px] text-slate-500">
-                Batch load: <strong>{dr.active_orders.length}/2</strong> · Delivered today: <strong>{dr.completed_deliveries_today}</strong>
+                Batch: <strong>{dr.active_orders.length}/2</strong> · Today: <strong>{dr.completed_deliveries_today}/{cap}</strong>
               </div>
+              <div className="mt-0.5 text-[10px] text-slate-500">
+                Week: <strong>{dr.week_count ?? 0}/100</strong> · Month: <strong>{dr.month_count ?? 0}/300</strong>
+              </div>
+              {unlocked.length > 0 && (
+                <div className="mt-1.5 flex flex-wrap gap-1">
+                  {unlocked.map((b) => (
+                    <span key={b.id} className="rounded-full bg-amber-100 px-2 py-0.5 text-[9px] font-extrabold text-amber-800">
+                      🏅 {b.title}
+                    </span>
+                  ))}
+                </div>
+              )}
               <div className="mt-1 font-mono text-[9px] text-slate-400">
                 Grid: ({Math.round(dr.coord[0])}, {Math.round(dr.coord[1])})m
               </div>
               {!dr.available && (
                 <button
                   disabled={busyId === dr.id}
-                  onClick={() => void handleRestoreRider(dr.id)}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void handleRestoreRider(dr.id);
+                  }}
                   className="mt-2 w-full rounded-lg bg-emerald-700 px-2 py-1.5 text-[10px] font-extrabold text-white hover:bg-emerald-800"
                 >
                   Restore Rider
@@ -314,7 +354,84 @@ export default function AdminDashboard({ session, orders, campus, live, onRefres
         })}
       </div>
 
-      <LazyCampus3DMap token={session.token} campus={campus} live={live} orders={orders} />
+      <section className="rounded-2xl border border-slate-100 bg-white p-4 shadow-card">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-extrabold text-swiggy-ink">
+              Live Fleet Telemetry {focusedRiderId ? `· Isolated View: ${focusedRiderId}` : '· All Campus Riders'}
+            </h2>
+            <p className="text-[11px] text-slate-500">
+              Select any rider to focus the live map exclusively on them (hides all other riders).
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            <button
+              type="button"
+              onClick={() => { setFocusedRiderId(null); setInspectedRiderStats(null); }}
+              className={`rounded-lg px-2.5 py-1 text-[11px] font-extrabold ${
+                focusedRiderId === null ? 'bg-swiggy-ink text-white' : 'border border-slate-200 bg-white text-slate-700'
+              }`}
+            >
+              All Riders
+            </button>
+            {(dispatch?.riders ?? []).map((dr) => (
+              <button
+                key={dr.id}
+                type="button"
+                onClick={() => {
+                  setFocusedRiderId(dr.id);
+                  void getRiderStats(session.token, dr.id).then(setInspectedRiderStats).catch(() => {});
+                }}
+                className={`rounded-lg px-2.5 py-1 text-[11px] font-extrabold ${
+                  focusedRiderId === dr.id ? 'bg-swiggy-orange text-white' : 'border border-slate-200 bg-white text-slate-700 hover:border-swiggy-orange'
+                }`}
+              >
+                {dr.name}
+              </button>
+            ))}
+          </div>
+        </div>
+        <LazyCampus3DMap
+          token={session.token}
+          campus={campus}
+          live={live}
+          orders={orders}
+          onlyRiderId={focusedRiderId}
+        />
+        {inspectedRiderStats && (
+          <div className="mt-4 rounded-xl border border-orange-200 bg-orange-50/40 p-3.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <strong className="text-swiggy-ink">
+                {inspectedRiderStats.rider_name} ({inspectedRiderStats.rider_id}) · Recent Deliveries ({inspectedRiderStats.today_count}/{inspectedRiderStats.daily_cap} today · {inspectedRiderStats.week_count} 7d · {inspectedRiderStats.month_count} 30d)
+              </strong>
+              <button
+                type="button"
+                onClick={() => { setFocusedRiderId(null); setInspectedRiderStats(null); }}
+                className="text-[11px] font-extrabold text-swiggy-orange hover:underline"
+              >
+                Show All Riders
+              </button>
+            </div>
+            {inspectedRiderStats.history.length > 0 ? (
+              <div className="mt-2 flex flex-wrap gap-2">
+                {inspectedRiderStats.history.slice(0, 6).map((h) => (
+                  <span key={h.order_id} className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold">
+                    #{h.order_id}: {h.canteen} → {h.destination} (₹{h.grand_total})
+                  </span>
+                ))}
+              </div>
+            ) : (
+              <p className="mt-1 text-[11px] text-slate-500">No completed deliveries logged yet for this rider.</p>
+            )}
+          </div>
+        )}
+      </section>
+
+      <CampusCalendarWidget
+        token={session.token}
+        title="Campus-Wide Order Calendar & Schedule"
+        ordersSignal={orders.length}
+      />
 
       <section className="rounded-2xl border border-slate-100 bg-white p-5 shadow-card">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -455,6 +572,12 @@ export default function AdminDashboard({ session, orders, campus, live, onRefres
         </div>
       </section>
 
+      <CampusCalendarWidget
+        token={session.token}
+        title="Campus-Wide Order Calendar & Schedule"
+        ordersSignal={orders.length}
+      />
+
       <section className="rounded-2xl border border-slate-100 bg-white p-5 shadow-card">
         <div className="flex items-center justify-between gap-2">
           <div>
@@ -515,6 +638,12 @@ export default function AdminDashboard({ session, orders, campus, live, onRefres
           {!tickets.length && <p className="text-xs text-slate-400">No support tickets raised yet.</p>}
         </div>
       </section>
+
+      <CampusCalendarWidget
+        token={session.token}
+        title="Campus-Wide Order Calendar & Schedule"
+        ordersSignal={orders.length}
+      />
 
       <section className="rounded-2xl border border-slate-100 bg-white p-5 shadow-card">
         <button

@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { bearing as turfBearing, distance as turfDistance, lineSlice, lineString, nearestPointOnLine, point } from '@turf/turf';
+import { along, bearing as turfBearing, distance as turfDistance, length as turfLength, lineSlice, lineString, nearestPointOnLine, point } from '@turf/turf';
 import maplibregl, { type Map as MapLibreMap, type Marker, type StyleSpecification } from 'maplibre-gl';
 import { createCampusRouter } from '../campusRouting';
-import type { CampusGeoJSON, LiveSnapshot, Order } from '../types';
+import type { CampusGeoJSON, LiveSnapshot, Order, Rider } from '../types';
 
 interface Props {
   token: string;
@@ -10,6 +10,8 @@ interface Props {
   live: LiveSnapshot | null;
   orders?: Order[];
   focusOrderId?: string;
+  onlyRiderId?: string | null;
+  hideUnassignedRiders?: boolean;
   previewCanteen?: string;
   previewDestination?: string;
   className?: string;
@@ -24,6 +26,56 @@ interface MarkerItem {
   speed: HTMLSpanElement;
   frame: number | null;
   currentPos: [number, number];
+  currentBearing: number;
+}
+
+function lerpAngle(fromDeg: number, toDeg: number, factor: number): number {
+  const delta = ((((toDeg - fromDeg) % 360) + 540) % 360) - 180;
+  return ((fromDeg + delta * factor) % 360 + 360) % 360;
+}
+
+function interpolateAlongPath(
+  pathCoords: [number, number][] | undefined,
+  start: [number, number],
+  target: [number, number],
+  progress: number,
+): [number, number] {
+  if (pathCoords && pathCoords.length >= 2) {
+    try {
+      const pathLine = lineString(pathCoords);
+      const snapStart = nearestPointOnLine(pathLine, point(start), { units: 'meters' });
+      const snapTarget = nearestPointOnLine(pathLine, point(target), { units: 'meters' });
+      if ((snapStart.properties.dist ?? 999) <= 45 && (snapTarget.properties.dist ?? 999) <= 45) {
+        const sliced = lineSlice(snapStart, snapTarget, pathLine);
+        const totalKm = turfLength(sliced, { units: 'kilometers' });
+        if (totalKm > 0.0005 && progress < 1) {
+          const alongPt = along(sliced, totalKm * progress, { units: 'kilometers' });
+          return alongPt.geometry.coordinates as [number, number];
+        }
+      }
+    } catch {
+      /* Fall back to smooth linear segment interpolation. */
+    }
+  }
+  return [
+    start[0] + (target[0] - start[0]) * progress,
+    start[1] + (target[1] - start[1]) * progress,
+  ];
+}
+
+function filterVisibleRiders(
+  riders: Rider[],
+  assignedRiderId: string | null,
+  onlyRiderId?: string | null,
+  hideUnassignedRiders?: boolean,
+): Rider[] {
+  if (onlyRiderId) {
+    return riders.filter((rider) => rider.id === onlyRiderId);
+  }
+  if (hideUnassignedRiders) {
+    return assignedRiderId ? riders.filter((rider) => rider.id === assignedRiderId) : [];
+  }
+  return riders;
 }
 
 const EMPTY: GeoJSON.FeatureCollection = { type: 'FeatureCollection', features: [] };
@@ -43,6 +95,8 @@ export default function Campus3DMap({
   live,
   orders = [],
   focusOrderId,
+  onlyRiderId,
+  hideUnassignedRiders = false,
   previewCanteen,
   previewDestination,
   className = '',
@@ -58,6 +112,8 @@ export default function Campus3DMap({
     live,
     orders,
     focusOrderId,
+    onlyRiderId,
+    hideUnassignedRiders,
     route: null as [number, number][] | null,
     pickupLabel: undefined as string | undefined,
     dropoffLabel: undefined as string | undefined,
@@ -84,6 +140,8 @@ export default function Campus3DMap({
     live,
     orders,
     focusOrderId,
+    onlyRiderId,
+    hideUnassignedRiders,
     route,
     pickupLabel: activeCanteen,
     dropoffLabel: activeDestination,
@@ -285,10 +343,10 @@ export default function Campus3DMap({
 
     function updateMarkers() {
       if (!map.getStyle()) return;
-      const { live: snapshot, orders: orderList, focusOrderId: focus } = latestRef.current;
+      const { live: snapshot, orders: orderList, focusOrderId: focus, onlyRiderId: isolatedRiderId, hideUnassignedRiders: hideIdle, route: orderRoute } = latestRef.current;
       const selected = orderList.find((order) => order.id === focus) ?? orderList.find((order) => !['DELIVERED', 'CANCELLED'].includes(order.status));
       const assignedRiderId = selected?.rider_id ?? null;
-      const riders = snapshot?.riders ?? [];
+      const riders = filterVisibleRiders(snapshot?.riders ?? [], assignedRiderId, isolatedRiderId, hideIdle);
       const ids = new Set(riders.map((rider) => rider.id));
       for (const [id, item] of markersRef.current) {
         if (ids.has(id)) continue;
@@ -313,7 +371,7 @@ export default function Campus3DMap({
           const icon = document.createElement('div');
           icon.className = 'scooty-icon';
           icon.innerHTML =
-            '<svg viewBox="0 0 48 34" aria-hidden="true"><circle cx="12" cy="26" r="5.5" fill="#FC8019" stroke="white" stroke-width="2.5"/><circle cx="37" cy="26" r="5.5" fill="#FC8019" stroke="white" stroke-width="2.5"/><path d="M11 24h11l-4-9h8l6 9h6M19 15l-3-4h7l4 4M18 14c1-6 5-9 11-9 4 0 7 2 8 5h-9c-3 0-5 2-6 5M22 24h9" fill="none" stroke="white" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><path d="M30 11h6" stroke="#FFE3CC" stroke-width="2.5" stroke-linecap="round"/></svg>';
+            '<svg viewBox="0 0 48 34" aria-hidden="true"><g class="scooty-wheel scooty-wheel-back"><circle cx="12" cy="26" r="5.5" fill="#FC8019" stroke="white" stroke-width="2.4"/><path d="M12 21.5v9M7.5 26h9" stroke="#FFE3CC" stroke-width="1.4" stroke-linecap="round"/></g><g class="scooty-wheel scooty-wheel-front"><circle cx="37" cy="26" r="5.5" fill="#FC8019" stroke="white" stroke-width="2.4"/><path d="M37 21.5v9M32.5 26h9" stroke="#FFE3CC" stroke-width="1.4" stroke-linecap="round"/></g><path d="M11 24h11l-4-9h8l6 9h6M19 15l-3-4h7l4 4M18 14c1-6 5-9 11-9 4 0 7 2 8 5h-9c-3 0-5 2-6 5M22 24h9" fill="none" stroke="white" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M37 12l7-2.2v4.4z" fill="#FEF08A" opacity="0.88"/><path d="M30 11h6" stroke="#FFE3CC" stroke-width="2.5" stroke-linecap="round"/></svg>';
           const label = document.createElement('span');
           label.className = 'scooty-label';
           const name = document.createElement('span');
@@ -339,6 +397,7 @@ export default function Campus3DMap({
             speed,
             frame: null,
             currentPos: [...rider.position] as [number, number],
+            currentBearing: rider.bearing ?? 0,
           };
           markersRef.current.set(rider.id, item);
         }
@@ -350,18 +409,19 @@ export default function Campus3DMap({
         const duration = rider.location_source === 'gps' || rider.location_source === 'simulation' ? 950 : 210;
         const movement = turfDistance(point(start), point(target), { units: 'meters' });
         const moveBearing = movement > 0.2 ? turfBearing(point(start), point(target)) : rider.bearing;
-        const normalizedBearing = ((moveBearing % 360) + 360) % 360;
-        item.headingRing.style.transform = `rotate(${normalizedBearing}deg)`;
-        item.element.classList.toggle('scooty-marker-flip', normalizedBearing > 180 && normalizedBearing < 360);
+        const targetBearing = ((moveBearing % 360) + 360) % 360;
+        const startBearing = item.currentBearing;
+        const pathCoords = (rider.route && rider.route.length >= 2) ? rider.route : (orderRoute ?? undefined);
 
         const animate = (now: number) => {
           const progress = Math.min(1, (now - startedAt) / duration);
-          const nextPos: [number, number] = [
-            start[0] + (target[0] - start[0]) * progress,
-            start[1] + (target[1] - start[1]) * progress,
-          ];
+          const nextPos = interpolateAlongPath(pathCoords, start, target, progress);
+          const smoothedBearing = lerpAngle(startBearing, targetBearing, progress);
           item!.currentPos = nextPos;
+          item!.currentBearing = smoothedBearing;
           item!.marker.setLngLat(nextPos);
+          item!.headingRing.style.transform = `rotate(${smoothedBearing}deg)`;
+          item!.element.classList.toggle('scooty-marker-flip', smoothedBearing > 180 && smoothedBearing < 360);
           if (progress < 1) item!.frame = requestAnimationFrame(animate);
           else item!.frame = null;
         };
@@ -369,7 +429,10 @@ export default function Campus3DMap({
           item.frame = requestAnimationFrame(animate);
         } else {
           item.currentPos = target;
+          item.currentBearing = targetBearing;
           item.marker.setLngLat(target);
+          item.headingRing.style.transform = `rotate(${targetBearing}deg)`;
+          item.element.classList.toggle('scooty-marker-flip', targetBearing > 180 && targetBearing < 360);
         }
 
         const isAssigned = assignedRiderId ? rider.id === assignedRiderId : Boolean(rider.order_id);
@@ -423,7 +486,7 @@ export default function Campus3DMap({
 
   useEffect(() => {
     if (mapReady) updateRef.current();
-  }, [live, orders, focusOrderId, campus, route, mapReady]);
+  }, [live, orders, focusOrderId, onlyRiderId, hideUnassignedRiders, campus, route, mapReady]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -459,14 +522,18 @@ export default function Campus3DMap({
     if (rider) map.easeTo({ center: rider.position, bearing: rider.bearing, pitch: 60, zoom: 17.5, duration: 220 });
   }, [follow, live, orders, focusOrderId]);
 
-  const activeCount = useMemo(() => live?.riders.length ?? 0, [live]);
+  const activeCount = useMemo(() => {
+    const riders = live?.riders ?? [];
+    const selected = orders.find((order) => order.id === focusOrderId) ?? orders.find((order) => !['DELIVERED', 'CANCELLED'].includes(order.status));
+    return filterVisibleRiders(riders, selected?.rider_id ?? null, onlyRiderId, hideUnassignedRiders).length;
+  }, [live, orders, focusOrderId, onlyRiderId, hideUnassignedRiders]);
   return (
     <div className={`map-shell ${className}`}>
       <div ref={containerRef} className="map-canvas" />
       <div className="absolute left-3 top-3 z-10 rounded-xl bg-white/95 px-3 py-2 shadow-card">
         <div className="text-xs font-extrabold">Amrita Ettimadai · 3D campus</div>
         <div className="mt-0.5 text-[10px] font-semibold text-swiggy-slate">
-          {activeCount} live riders · {usingFallback ? 'local 3D campus map' : 'OpenStreetMap + 3D buildings'}
+          {onlyRiderId ? `Focused on ${onlyRiderId}` : hideUnassignedRiders ? (activeCount ? 'Designated rider active' : 'Awaiting rider allocation') : `${activeCount} live riders`} · {usingFallback ? 'local 3D campus map' : 'OpenStreetMap + 3D buildings'}
         </div>
       </div>
       <button

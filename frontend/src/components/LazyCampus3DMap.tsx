@@ -9,6 +9,8 @@ interface Props {
   live: LiveSnapshot | null;
   orders?: Order[];
   focusOrderId?: string;
+  onlyRiderId?: string | null;
+  hideUnassignedRiders?: boolean;
   previewCanteen?: string;
   previewDestination?: string;
   className?: string;

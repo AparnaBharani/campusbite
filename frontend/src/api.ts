@@ -2,11 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { length, lineString, nearestPointOnLine, point } from '@turf/turf';
 import { createCampusRouter } from './campusRouting';
 import type {
-  AdminStats, BillPreview, CampusGeoJSON, CampusLocations, CampusMapData, CostMatrixRow,
+  AdminStats, BillPreview, CalendarResponse, CampusGeoJSON, CampusLocations, CampusMapData, CostMatrixRow,
   Coupon, DispatchState, FleetUtilization, LiveSnapshot, MenuItem, OffersResponse, Order, OrderMessage,
   OrderReview, PaymentConfigInfo, PaymentOrderSession, ProfileSummary, RecommendationsResponse,
-  RiderLocationMessage, SavedAddress, SearchResponse, Session, SmtpStatus, SubmitUtrPayload,
-  SupportTicket, VerifyPaymentPayload,
+  RiderLocationMessage, RiderStats, RouteEtaResponse, SavedAddress, SearchResponse, Session, SmtpStatus,
+  SubmitUtrPayload, SupportTicket, VerifyPaymentPayload,
 } from './types';
 
 const API_BASE = (import.meta.env.VITE_API_URL as string | undefined)?.replace(/\/$/, '') ?? '';
@@ -336,3 +336,28 @@ export const resolveSupportTicket = (
   ticketId: string,
   body: { status: 'IN_REVIEW' | 'RESOLVED'; resolution_note: string; refund_amount: number },
 ) => api<SupportTicket>(`/api/support/tickets/${ticketId}/resolve`, token, { method: 'POST', body: JSON.stringify(body) });
+
+export const getCampusRouteEta = (origin: string, destination: string) =>
+  api<RouteEtaResponse>(
+    `/api/campus/route-eta?origin=${encodeURIComponent(origin)}&destination=${encodeURIComponent(destination)}`,
+  );
+
+export const getOrderCalendar = (token: string, date?: string) =>
+  api<CalendarResponse>(
+    date ? `/api/orders/calendar?date=${encodeURIComponent(date)}` : '/api/orders/calendar',
+    token,
+  );
+
+export const getMyRiderStats = (token: string, date?: string) =>
+  api<RiderStats>(
+    date ? `/api/riders/me/stats?date=${encodeURIComponent(date)}` : '/api/riders/me/stats',
+    token,
+  );
+
+export const getRiderStats = (token: string, riderId: string, date?: string) =>
+  api<RiderStats>(
+    date
+      ? `/api/riders/${encodeURIComponent(riderId)}/stats?date=${encodeURIComponent(date)}`
+      : `/api/riders/${encodeURIComponent(riderId)}/stats`,
+    token,
+  );

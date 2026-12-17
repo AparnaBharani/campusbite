@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import heapq
 import json
 import logging
 import math
@@ -76,8 +77,36 @@ DESTINATIONS: dict[str, tuple[float, float]] = {
 }
 
 
+HIGHWAY_SPEED_KMH: dict[str, float] = {
+    "residential": 22.0,
+    "unclassified": 20.0,
+    "service": 16.0,
+    "campus_road": 20.0,
+    "living_street": 15.0,
+    "track": 14.0,
+    "footway": 12.0,
+    "path": 12.0,
+    "steps": 6.0,
+    "pedestrian": 12.0,
+    "cycleway": 16.0,
+}
+DEFAULT_ROAD_SPEED_KMH = 18.0
+
+
 def _distance_m(a: tuple[float, float], b: tuple[float, float]) -> float:
     return math.hypot((a[0] - b[0]) * 111_320 * math.cos(math.radians(a[1])), (a[1] - b[1]) * 111_320)
+
+
+def _bearing_deg(a: tuple[float, float], b: tuple[float, float]) -> float:
+    lon1, lat1, lon2, lat2 = map(math.radians, (a[0], a[1], b[0], b[1]))
+    y = math.sin(lon2 - lon1) * math.cos(lat2)
+    x = math.cos(lat1) * math.sin(lat2) - math.sin(lat1) * math.cos(lat2) * math.cos(lon2 - lon1)
+    return (math.degrees(math.atan2(y, x)) + 360.0) % 360.0
+
+
+def _turn_angle_deg(b1: float, b2: float) -> float:
+    diff = abs(b2 - b1) % 360.0
+    return 360.0 - diff if diff > 180.0 else diff
 
 
 def _route_weight(a: tuple[float, float], b: tuple[float, float]) -> float:
@@ -414,48 +443,145 @@ class CampusMap:
                 target = self.landmark_coordinates.get(name, (lng, lat))
                 self.landmark_nodes[name] = min(nodes, key=lambda n: _distance_m(target, (float(self.graph.nodes[n]["x"]), float(self.graph.nodes[n]["y"]))))
 
-    def route(self, start_name: str, end_name: str) -> list[list[float]]:
+    def _nearest_node(self, coord: tuple[float, float] | list[float]) -> int:
+        if not self.landmark_nodes:
+            self._snap_landmarks()
+        target = (float(coord[0]), float(coord[1]))
+        nodes = list(self.graph.nodes)
+        if not nodes:
+            raise nx.NetworkXNoPath("Campus road graph has no nodes")
+        return min(
+            nodes,
+            key=lambda n: _distance_m(
+                target,
+                (float(self.graph.nodes[n]["x"]), float(self.graph.nodes[n]["y"])),
+            ),
+        )
+
+    def _edge_speed_kmh(self, u: int, v: int) -> float:
+        data_map = self.graph.get_edge_data(u, v) or self.graph.get_edge_data(v, u) or {}
+        if isinstance(data_map, dict):
+            for edge_data in data_map.values():
+                if isinstance(edge_data, dict):
+                    hw = str(edge_data.get("highway") or "").strip().lower()
+                    if hw in HIGHWAY_SPEED_KMH:
+                        return HIGHWAY_SPEED_KMH[hw]
+        return DEFAULT_ROAD_SPEED_KMH
+
+    def _build_adjacency(self, undirected: bool = False) -> dict[int, list[tuple[int, float]]]:
+        adj: dict[int, list[tuple[int, float]]] = {}
+        for a, b, data in self.graph.edges(data=True):
+            w = max(0.5, float(data.get("length", 0) or _distance_m(
+                (float(self.graph.nodes[a]["x"]), float(self.graph.nodes[a]["y"])),
+                (float(self.graph.nodes[b]["x"]), float(self.graph.nodes[b]["y"])),
+            )))
+            adj.setdefault(a, []).append((b, w))
+            if undirected:
+                adj.setdefault(b, []).append((a, w))
+        return adj
+
+    def _dijkstra_nodes(self, start: int, end: int, adj: dict[int, list[tuple[int, float]]]) -> list[int] | None:
+        if start == end:
+            return [start]
+        dist: dict[int, float] = {start: 0.0}
+        prev: dict[int, int] = {}
+        heap: list[tuple[float, int]] = [(0.0, start)]
+        visited: set[int] = set()
+        while heap:
+            cur_dist, cur = heapq.heappop(heap)
+            if cur in visited:
+                continue
+            visited.add(cur)
+            if cur == end:
+                break
+            for nxt, weight in adj.get(cur, ()):
+                cand = cur_dist + weight
+                if cand < dist.get(nxt, math.inf):
+                    dist[nxt] = cand
+                    prev[nxt] = cur
+                    heapq.heappush(heap, (cand, nxt))
+        if end not in dist:
+            return None
+        path = [end]
+        while path[0] != start:
+            parent = prev.get(path[0])
+            if parent is None:
+                return None
+            path.insert(0, parent)
+        return path
+
+    def _compute_path_eta(self, node_path: list[int]) -> dict[str, Any]:
+        coords = [[float(self.graph.nodes[node]["x"]), float(self.graph.nodes[node]["y"])] for node in node_path]
+        if len(node_path) < 2:
+            return {
+                "coordinates": coords,
+                "distance_m": 0.0,
+                "travel_sec": 15,
+                "travel_min": 0.25,
+                "avg_speed_kmh": DEFAULT_ROAD_SPEED_KMH,
+            }
+        total_m = 0.0
+        total_sec = 0.0
+        prev_bearing: float | None = None
+        for u, v in zip(node_path, node_path[1:]):
+            p1 = (float(self.graph.nodes[u]["x"]), float(self.graph.nodes[u]["y"]))
+            p2 = (float(self.graph.nodes[v]["x"]), float(self.graph.nodes[v]["y"]))
+            seg_len = max(0.5, _distance_m(p1, p2))
+            speed_kmh = self._edge_speed_kmh(u, v)
+            total_m += seg_len
+            total_sec += seg_len / (speed_kmh / 3.6)
+            bearing = _bearing_deg(p1, p2)
+            if prev_bearing is not None and seg_len >= 2.0:
+                turn = _turn_angle_deg(prev_bearing, bearing)
+                if turn >= 55.0:
+                    total_sec += 6.0
+                elif turn >= 25.0:
+                    total_sec += 3.0
+                elif turn >= 10.0:
+                    total_sec += 1.0
+            prev_bearing = bearing
+        travel_sec = max(15, round(total_sec))
+        avg_speed = round((total_m / max(1.0, total_sec)) * 3.6, 1)
+        return {
+            "coordinates": coords,
+            "distance_m": round(total_m, 1),
+            "travel_sec": travel_sec,
+            "travel_min": round(travel_sec / 60.0, 2),
+            "avg_speed_kmh": avg_speed,
+        }
+
+    def route_with_eta(self, start_name: str, end_name: str) -> dict[str, Any]:
         if not self.landmark_nodes:
             self._snap_landmarks()
         start = self.landmark_nodes[start_name]
         end = self.landmark_nodes[end_name]
-        adjacency = self.graph.graph.get("campus_connect_adjacency")
-        if adjacency is None:
-            adjacency = {}
-            for a, b, data in self.graph.edges(data=True):
-                adjacency.setdefault(a, []).append((b, float(data.get("length", 0))))
-        distances = {start: 0.0}
-        previous: dict[int, int] = {}
-        unvisited = set(self.graph.nodes)
-        while unvisited:
-            current = None
-            best = math.inf
-            for candidate in unvisited:
-                value = distances.get(candidate, math.inf)
-                if value < best:
-                    current = candidate
-                    best = value
-            if current is None or best == math.inf:
-                break
-            if current == end:
-                break
-            unvisited.remove(current)
-            for neighbor, weight in adjacency.get(current, []):
-                if neighbor not in unvisited:
-                    continue
-                candidate_distance = best + weight
-                if candidate_distance < distances.get(neighbor, math.inf):
-                    distances[neighbor] = candidate_distance
-                    previous[neighbor] = current
-        if end not in distances:
+        adj = self.graph.graph.get("campus_connect_adjacency")
+        if adj is None:
+            adj = self._build_adjacency(undirected=False)
+        node_path = self._dijkstra_nodes(start, end, adj)
+        if node_path is None:
+            node_path = self._dijkstra_nodes(start, end, self._build_adjacency(undirected=True))
+        if node_path is None:
             raise nx.NetworkXNoPath(f"No campus road path between {start_name} and {end_name}")
-        path = [end]
-        while path[0] != start:
-            parent = previous.get(path[0])
-            if parent is None:
-                raise nx.NetworkXNoPath(f"No campus road path between {start_name} and {end_name}")
-            path.insert(0, parent)
-        return [[float(self.graph.nodes[node]["x"]), float(self.graph.nodes[node]["y"])] for node in path]
+        return self._compute_path_eta(node_path)
+
+    def route_with_eta_from_coord(self, start_coord: tuple[float, float] | list[float], end_name: str) -> dict[str, Any]:
+        if not self.landmark_nodes:
+            self._snap_landmarks()
+        start_node = self._nearest_node(start_coord)
+        end_node = self.landmark_nodes[end_name]
+        adj = self.graph.graph.get("campus_connect_adjacency")
+        if adj is None:
+            adj = self._build_adjacency(undirected=False)
+        node_path = self._dijkstra_nodes(start_node, end_node, adj)
+        if node_path is None:
+            node_path = self._dijkstra_nodes(start_node, end_node, self._build_adjacency(undirected=True))
+        if node_path is None:
+            raise nx.NetworkXNoPath(f"No campus road path to {end_name}")
+        return self._compute_path_eta(node_path)
+
+    def route(self, start_name: str, end_name: str) -> list[list[float]]:
+        return self.route_with_eta(start_name, end_name)["coordinates"]
 
     def snap_to_route(self, route: list[list[float]], position: list[float]) -> tuple[list[float], int, float]:
         if len(route) < 2:

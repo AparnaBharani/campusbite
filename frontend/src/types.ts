@@ -42,6 +42,9 @@ export interface Order {
   delivery_slot?: string | null; jit_state?: string | null; jit_hold_min?: number; estimated_delivery_min?: number;
   travel_eta_sec: number; total_eta_min: number; remaining_meters: number; pickup_remaining_meters: number; road_distance_m: number;
   review?: OrderReview | null;
+  delivered_at?: string | null;
+  scheduled_date?: string | null;
+  scheduled_for?: string | null;
 }
 export interface PaymentOrderSession {
   mode: 'razorpay' | 'direct_upi' | 'sandbox';
@@ -91,6 +94,10 @@ export interface DispatchRiderRuntime {
   coord: [number, number];
   active_orders: string[];
   completed_deliveries_today: number;
+  daily_cap?: number;
+  week_count?: number;
+  month_count?: number;
+  badges?: RiderBadge[];
   available: boolean;
   unavailable_reason: string | null;
 }
@@ -149,6 +156,7 @@ export interface JitInfo {
 }
 export interface DispatchState {
   riders: DispatchRiderRuntime[];
+  daily_cap?: number;
   weights: {
     w1_first_mile: number;
     w2_active_load: number;
@@ -167,7 +175,20 @@ export interface VerifyPaymentPayload {
   payment_app?: string;
   upi_id?: string;
 }
-export interface Rider { id: string; name: string; status: string; position: [number, number]; bearing: number; speed_kmh: number; order_id: string | null; route: [number, number][]; location_source?: 'simulator' | 'gps' | 'simulation' }
+export interface Rider {
+  id: string;
+  name: string;
+  status: string;
+  position: [number, number];
+  bearing: number;
+  speed_kmh: number;
+  order_id: string | null;
+  route: [number, number][];
+  location_source?: 'simulator' | 'gps' | 'simulation';
+  purpose?: string;
+  remaining_meters?: number;
+  eta_sec?: number;
+}
 export interface LiveRoute { order_id: string; rider_id: string; coordinates: [number, number][] }
 export interface LiveSnapshot { type: 'live'; timestamp: number; riders: Rider[]; routes: LiveRoute[]; orders: Order[]; menu?: MenuItem[] }
 export interface SmtpStatus { configured: boolean; host: string | null; port: number | null; from_address: string | null; is_local_catcher: boolean; allow_local_catcher: boolean; allowed_student_domains: string[]; enforce_staff_passwords?: boolean }
@@ -193,8 +214,75 @@ export interface SavedAddress {
 }
 export interface WalletLedgerEntry { id: number; order_id: string | null; delta: number; reason: string; created_at: string }
 export interface ProfileSummary {
-  wallet_balance: number; campus_one_member: boolean;
-  wallet_ledger: WalletLedgerEntry[]; saved_addresses: SavedAddress[];
+  wallet_balance: number;
+  campus_one_member: boolean;
+  wallet_ledger: WalletLedgerEntry[];
+  saved_addresses: SavedAddress[];
+  orders_today_count?: number;
+  daily_order_limit?: number;
+  orders_remaining_today?: number;
+  rider_stats?: RiderStats;
+}
+export interface RouteEtaResponse {
+  origin: string;
+  destination: string;
+  distance_m: number;
+  travel_sec: number;
+  travel_min: number;
+  avg_speed_kmh: number;
+  canteen_queue_count: number;
+  canteen_queue_delay_min: number;
+}
+export interface RiderBadge {
+  id: string;
+  title: string;
+  description: string;
+  target: number;
+  current: number;
+  unlocked: boolean;
+  motivation: string;
+}
+export interface RiderDeliveryHistoryItem {
+  order_id: string;
+  canteen: string;
+  destination: string;
+  student: string;
+  grand_total: number;
+  rider_tip: number;
+  items_summary: string;
+  delivered_at: string;
+  created_at: string;
+  delivered_date: string;
+  scheduled_date?: string | null;
+}
+export interface RiderStats {
+  rider_id: string;
+  rider_name: string;
+  today_date: string;
+  selected_date: string;
+  today_count: number;
+  selected_date_count: number;
+  daily_cap: number;
+  remaining_today: number;
+  active_count: number;
+  week_count: number;
+  month_count: number;
+  lifetime_count: number;
+  badges: RiderBadge[];
+  history: RiderDeliveryHistoryItem[];
+}
+export interface CalendarDayBucket {
+  total: number;
+  preorder: number;
+  delivered: number;
+  cancelled: number;
+  active: number;
+}
+export interface CalendarResponse {
+  selected_date: string;
+  today_date: string;
+  counts_by_date: Record<string, CalendarDayBucket>;
+  orders: Order[];
 }
 export interface OrderReview {
   order_id: string; student: string; canteen: string; rider_id: string | null;
