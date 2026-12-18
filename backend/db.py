@@ -160,12 +160,15 @@ def init_db(database_url: str | None = None, *, seed_count: int = DEFAULT_SEED_U
             min_size=min_size,
             max_size=max_size,
             timeout=5.0,
-            kwargs={"row_factory": dict_row, "connect_timeout": 3},
+            # prepare_threshold=None: server-side prepared statements break behind poolers such as Neon's PgBouncer.
+            kwargs={"row_factory": dict_row, "connect_timeout": 3, "prepare_threshold": None},
             open=True,
         )
         with pool.connection() as conn:
-            conn.execute("SELECT pg_advisory_lock(88421001)")
+            # A transaction-scoped lock is released by the commit or rollback itself, so it can never be left
+            # held on a pooled server connection and block every later cold start.
             try:
+                conn.execute("SELECT pg_advisory_xact_lock(88421001)")
                 for sql_file in sorted(MIGRATIONS_DIR.glob("*.sql")):
                     conn.execute(sql_file.read_text(encoding="utf-8"))
                 _seed_initial_data(conn, seed_count=seed_count)
@@ -173,8 +176,6 @@ def init_db(database_url: str | None = None, *, seed_count: int = DEFAULT_SEED_U
             except Exception:
                 conn.rollback()
                 raise
-            finally:
-                conn.execute("SELECT pg_advisory_unlock(88421001)")
         _pool = pool
         _db_error = None
         log.info("PostgreSQL pool ready (min=%s, max=%s)", min_size, max_size)
