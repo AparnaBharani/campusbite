@@ -2,8 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { length, lineString, nearestPointOnLine, point } from '@turf/turf';
 import { createCampusRouter } from './campusRouting';
 import type {
-  AdminStats, BillPreview, CalendarResponse, CampusGeoJSON, CampusLocations, CampusMapData, CostMatrixRow,
-  Coupon, DispatchState, FleetUtilization, LiveSnapshot, MenuItem, OffersResponse, Order, OrderMessage,
+  AdminStats, BillPreview, CalendarResponse, CallAction, CallSignal, CampusGeoJSON, CampusLocations, CampusMapData, CostMatrixRow,
+  Coupon, DispatchState, FleetUtilization, LiveSnapshot, MenuItem, NextOrderPrediction, OffersResponse, Order, OrderMessage,
   OrderReview, PaymentConfigInfo, PaymentOrderSession, ProfileSummary, RecommendationsResponse,
   RiderLocationMessage, RiderStats, RouteEtaResponse, SavedAddress, SearchResponse, Session, SmtpStatus,
   SubmitUtrPayload, SupportTicket, VerifyPaymentPayload,
@@ -33,10 +33,10 @@ export async function login(credential: string, password?: string): Promise<Sess
 }
 
 export async function registerStudent(payload: {
-  credential: string;
   name: string;
   email: string;
   password: string;
+  code: string;
 }): Promise<Session> {
   return api<Session>('/api/auth/register', undefined, {
     method: 'POST',
@@ -45,11 +45,13 @@ export async function registerStudent(payload: {
 }
 
 export const getOtpStatus = () => api<SmtpStatus>('/api/auth/otp-status');
-export const requestEmailOtp = (email: string) =>
+export const requestEmailOtp = (email: string, purpose: 'login' | 'signup' | 'reset' = 'login') =>
   api<{ message: string }>('/api/auth/request-otp', undefined, {
     method: 'POST',
-    body: JSON.stringify({ email }),
+    body: JSON.stringify({ email, purpose }),
   });
+export const resetPassword = (payload: { email: string; code: string; password: string }) =>
+  api<Session>('/api/auth/reset-password', undefined, { method: 'POST', body: JSON.stringify(payload) });
 export const verifyEmailOtpLogin = (email: string, code: string) =>
   api<Session>('/api/auth/verify-otp-login', undefined, {
     method: 'POST',
@@ -57,12 +59,19 @@ export const verifyEmailOtpLogin = (email: string, code: string) =>
   });
 export const logoutApi = (token?: string) =>
   api<{ message: string }>('/api/auth/logout', token, { method: 'POST', body: '{}' });
-export const setAccountPassword = (token: string, password: string) =>
-  api<{ message: string }>('/api/auth/set-password', token, { method: 'POST', body: JSON.stringify({ password }) });
+export const setAccountPassword = (token: string, password: string, currentPassword?: string) =>
+  api<{ message: string }>('/api/auth/set-password', token, {
+    method: 'POST',
+    body: JSON.stringify({ password, current_password: currentPassword }),
+  });
 export const searchDishes = (q: string) =>
   api<SearchResponse>(`/api/search?q=${encodeURIComponent(q)}`);
 export const getRecommendations = (token: string) =>
   api<RecommendationsResponse>('/api/recommendations', token);
+export const getNextOrderPrediction = (token: string) =>
+  api<NextOrderPrediction>('/api/predictions/next-order', token);
+export const getIceServers = (token: string) =>
+  api<{ ice_servers: RTCIceServer[] }>('/api/calls/ice-servers', token);
 export const getOffers = (token: string) =>
   api<OffersResponse>('/api/offers', token);
 
@@ -72,6 +81,7 @@ export function useLive(token: string | null, campus: CampusGeoJSON | null) {
   const [liveError, setLiveError] = useState('');
   const socketRef = useRef<WebSocket | null>(null);
   const channelRef = useRef<BroadcastChannel | null>(null);
+  const callSignalRef = useRef<((signal: CallSignal) => void) | null>(null);
   const overridesRef = useRef(new Map<string, { position: [number, number]; source: 'gps' | 'simulation'; updatedAt: number }>());
   const routeCacheRef = useRef(new Map<string, [number, number][] | null>());
   const campusRouter = useMemo(() => campus ? createCampusRouter(campus) : null, [campus]);
@@ -141,6 +151,13 @@ export function useLive(token: string | null, campus: CampusGeoJSON | null) {
     return true;
   }, [applyLocation]);
 
+  const sendCallSignal = useCallback((signal: { order_id: string; call_id: string; action: CallAction; payload?: unknown }) => {
+    const socket = socketRef.current;
+    if (!socket || socket.readyState !== WebSocket.OPEN) return false;
+    socket.send(JSON.stringify({ type: 'call_signal', ...signal }));
+    return true;
+  }, []);
+
   useEffect(() => {
     if (!token) {
       setSnapshot(null);
@@ -185,8 +202,9 @@ export function useLive(token: string | null, campus: CampusGeoJSON | null) {
       socket.onopen = () => { setConnected(true); setLiveError(''); };
       socket.onmessage = (event) => {
         try {
-          const message = JSON.parse(event.data) as LiveSnapshot | { type: 'location_error'; detail?: string };
+          const message = JSON.parse(event.data) as LiveSnapshot | CallSignal | { type: 'location_error'; detail?: string };
           if (message.type === 'live') setSnapshot(mergeFreshLocations(message));
+          else if (message.type === 'call_signal') callSignalRef.current?.(message);
           else if (message.type === 'location_error' && message.detail) setLiveError(message.detail);
         } catch { /* Ignore malformed telemetry frames. */ }
       };
@@ -207,7 +225,7 @@ export function useLive(token: string | null, campus: CampusGeoJSON | null) {
       if (channelRef.current === channel) channelRef.current = null;
     };
   }, [token, applyLocation, mergeFreshLocations]);
-  return { snapshot, connected, liveError, sendLocation };
+  return { snapshot, connected, liveError, sendLocation, sendCallSignal, callSignalRef };
 }
 
 export const getMenu = (canteen?: string) =>

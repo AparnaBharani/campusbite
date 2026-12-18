@@ -18,6 +18,9 @@
   - **Post-Delivery Ratings & Personalized Recommendations:** Rate food and delivery partners (`1★–5★` + tags/comments) directly from the storefront or Order Tracker; past deliveries and reviews immediately re-rank **"Recommended for you"** alongside a **28-day IST weekday-hour demand forecast**.
 - **Hybrid Semantic Dish Search:** CPU-based character/word hash embeddings combined with Okapi BM25, exact dish matching, and mealtime-intent detection (`GET /api/search`).
 - **Swiggy-Inspired Dispatch Engine:** Spatial metric grid, Just-in-Time (JIT) hold calculation, VRP-lite 2-order batching, exact Branch-and-Bound Minimum-Cost Bipartite Matching, `≥ 75%` fleet utilization load shedding, and SAGA-style rider breakdown recovery.
+- **Student Accounts:** B.Tech, M.Tech and research scholars register with campus mail, a password and an emailed 6-digit code. Forgot password sends a reset code to the same mailbox and signs out older sessions.
+- **In-App Voice Calls:** Student and rider call each other in the browser over WebRTC; no phone numbers are shared. Both must be signed in, and the site must run on HTTPS or localhost. Set `TURN_*` if campus Wi-Fi blocks direct connections.
+- **Next-Order Prediction:** From the second delivered order, a lightweight model trained on campus order history predicts the student's next dish (`backend/next_order.py`).
 - **3D Campus Map & Multi-Mode Checkout:** Road-snapped scooty routing across `513` OpenStreetMap nodes with MapLibre 3D buildings, plus Razorpay, Direct UPI (12-digit UTR verification), Campus Wallet, Sandbox UPI, and Cash on Delivery (COD) confirmed via 4-digit OTP.
 - **Scalable Persistence & Caching:** Connection-pooled PostgreSQL (`psycopg_pool`, advisory-locked SQL migrations `001`–`008`), Redis (`redis.asyncio`) caching & rate limiting, and dynamic student scaling (`1,200` to `9,000+` users), with zero-config in-memory fallback for local testing.
 
@@ -41,6 +44,14 @@
 - Node.js 20+ (`npm --prefix frontend install`)
 - Optional: PostgreSQL (`DATABASE_URL` in `backend/.env`) and Redis (`REDIS_URL`). Without them, the backend automatically starts with its complete in-memory store.
 
+### First-Time Setup
+```powershell
+python backend/setup_local.py db      # private PostgreSQL database for this project (port 15433)
+python backend/setup_local.py staff   # generate staff passwords, saved to backend/.env.staff-passwords
+python backend/setup_local.py email   # Brevo SMTP key (send-only) for sign-up and reset codes, with a test email
+```
+`start.bat` starts this database again after a reboot. If you start the servers by hand, run `python backend/setup_local.py db` first.
+
 ### Run Locally
 You can launch both servers with `start.bat` on Windows, or in two terminals:
 
@@ -55,14 +66,14 @@ npm --prefix frontend run dev -- --host 0.0.0.0
 Open **<http://localhost:5173>** in your browser.
 
 ### Demo Credentials (Development / Sandbox)
-> Change default staff credentials and configure `DATABASE_URL` / `REDIS_URL` / `SESSION_SECRET` / `RAZORPAY_*` before production use.
+> Staff accounts have no password until you run `setup_local.py staff`. Configure `DATABASE_URL` / `REDIS_URL` / `SESSION_SECRET` / `RAZORPAY_*` before production use.
 
 | Role | Credential | Notes |
 | :--- | :--- | :--- |
-| **Student** | `CB.SC.U4AIE24220` | Or sign up / sign in via `@cb.students.amrita.edu` OTP |
-| **Main Canteen (`MC`)** | `MC` (`PASS: MC@amrita2026` in dev) | Manages Main Canteen orders, UTRs & menu |
-| **IT Canteen (`IT`)** | `IT` (`PASS: IT@amrita2026` in dev) | Manages IT Canteen orders, UTRs & menu |
-| **MBA Canteen (`MBA`)** | `MBA` (`PASS: MBA@amrita2026` in dev) | Manages MBA Canteen orders, UTRs & menu |
+| **Student** | Sign up with `@cb.students.amrita.edu` mail | Needs SMTP. For a local demo without email, set `DEMO_STUDENT_PASSWORD` and use `CB.SC.U4AIE24220` |
+| **Main Canteen (`MC`)** | `MC` | Manages Main Canteen orders, UTRs & menu |
+| **IT Canteen (`IT`)** | `IT` | Manages IT Canteen orders, UTRs & menu |
+| **MBA Canteen (`MBA`)** | `MBA` | Manages MBA Canteen orders, UTRs & menu |
 | **Campus Riders** | `RIDER-01` .. `RIDER-05` | Assigned across Ettimadai campus zones |
 | **Admin Ops** | `Admin1` | Fleet dispatch, Cost Matrix, user scaling & support tickets |
 
@@ -71,7 +82,7 @@ Open **<http://localhost:5173>** in your browser.
 ## Running Tests & Builds
 
 ```powershell
-# Backend unit test suite (28 tests covering maps, dispatch, billing, offers/preorder, reviews, search & security)
+# Backend unit test suite (covering maps, dispatch, billing, offers/preorder, reviews, search & security)
 python -m unittest discover -s backend -p "test_*.py" -v
 
 # Frontend TypeScript check & production Vite build

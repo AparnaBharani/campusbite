@@ -41,6 +41,7 @@ class LoginRequest(BaseModel):
 
 class RequestOtpRequest(BaseModel):
     email: str = Field(min_length=5, max_length=120)
+    purpose: Literal["login", "signup", "reset"] = "login"
 
 
 class VerifyEmailOtpRequest(BaseModel):
@@ -49,21 +50,27 @@ class VerifyEmailOtpRequest(BaseModel):
 
 
 class SetPasswordRequest(BaseModel):
-    password: str = Field(min_length=6, max_length=128)
+    password: str = Field(min_length=8, max_length=128)
+    current_password: str | None = Field(default=None, max_length=128)
 
 
-class RegisterRequest(BaseModel):
-    credential: str = Field(min_length=3, max_length=40, pattern=r"^[A-Za-z0-9._-]+$")
+class ResetPasswordRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=120)
+    code: str = Field(pattern=r"^\d{6}$")
+    password: str = Field(min_length=8, max_length=128)
+
+
+class RegisterRequest(ResetPasswordRequest):
+    """The roll number is taken from the verified campus mailbox, so nobody can claim someone else's."""
+
     name: str = Field(min_length=2, max_length=80)
-    email: str = Field(min_length=6, max_length=120)
-    password: str = Field(min_length=6, max_length=128)
 
-    @field_validator("email")
+    @field_validator("name")
     @classmethod
-    def valid_campus_email(cls, value: str) -> str:
-        cleaned = value.strip().lower()
-        if "@" not in cleaned or "." not in cleaned.split("@", 1)[1]:
-            raise ValueError("Enter a valid campus email address")
+    def strip_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if len(cleaned) < 2:
+            raise ValueError("Enter your name")
         return cleaned
 
 

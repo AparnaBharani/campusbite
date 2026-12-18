@@ -14,7 +14,8 @@ if str(BACKEND_DIR) not in sys.path:
 import main  # noqa: E402
 import payments  # noqa: E402
 from store import reset_parity_memory  # noqa: E402
-from auth import ACCOUNTS, login, register_student, resolve_session  # noqa: E402
+import auth  # noqa: E402
+from auth import ACCOUNTS, login, register_student, request_email_otp, resolve_session  # noqa: E402
 from models import (  # noqa: E402
     AcceptOrderRequest,
     CancelOrderRequest,
@@ -442,12 +443,10 @@ class PaymentFlowTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(replay_exc.exception.status_code, 409)
 
     async def test_student_registration_and_password_auth(self) -> None:
-        token, acc = await register_student(
-            "CB.SC.U4CSE25999",
-            "Test Student",
-            "cb.sc.u4cse25999@cb.students.amrita.edu",
-            "secret123",
-        )
+        email = "cb.sc.u4cse25999@cb.students.amrita.edu"
+        with patch.object(auth, "_send_smtp_email") as send:
+            await request_email_otp(email, "signup")
+        token, acc = await register_student("Test Student", email, "secret123", send.call_args.args[1])
         self.assertEqual(acc.role.value, "STUDENT")
         resolved = await resolve_session(token)
         self.assertIsNotNone(resolved)

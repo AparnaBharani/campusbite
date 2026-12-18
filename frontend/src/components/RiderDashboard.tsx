@@ -8,6 +8,7 @@ import CampusCalendarWidget from './CampusCalendarWidget';
 import LazyCampus3DMap from './LazyCampus3DMap';
 import { formatDurationSec, formatPrepClock } from './SwiggyBrand';
 import ToastStack, { type ToastItem } from './ToastStack';
+import { useVoiceCall } from './VoiceCall';
 
 interface Props { session: Session; orders: Order[]; campus: CampusGeoJSON | null; live: LiveSnapshot | null; liveError: string; sendLocation: (message: RiderLocationMessage) => boolean; onRefresh: () => Promise<void> }
 const active = new Set(['PREPARING_AWAITING_RIDER', 'RIDER_AT_CANTEEN', 'FOOD_RECEIVED', 'OUT_FOR_DELIVERY', 'ARRIVED_AT_HOSTEL']);
@@ -16,6 +17,7 @@ export default function RiderDashboard({ session, orders, campus, live, liveErro
   const [otp, setOtp] = useState(''); const [busy, setBusy] = useState(false); const [error, setError] = useState('');
   const [gpsSharing, setGpsSharing] = useState(false); const [simulating, setSimulating] = useState(false);
   const [soundEnabled, setSoundEnabled] = useState(true);
+  const { startCall, inCall } = useVoiceCall();
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [messages, setMessages] = useState<OrderMessage[]>([]);
   const [chatText, setChatText] = useState('');
@@ -347,7 +349,12 @@ export default function RiderDashboard({ session, orders, campus, live, liveErro
                 </div>
               )}
               <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs">
-                <div className="font-extrabold text-swiggy-ink">Student Chat (#{order.id})</div>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="font-extrabold text-swiggy-ink">Student Chat (#{order.id})</div>
+                  <button type="button" disabled={inCall} onClick={() => startCall(order.id, 'Student')} className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-extrabold text-swiggy-ink hover:border-swiggy-orange disabled:opacity-50">
+                    📞 Call student
+                  </button>
+                </div>
                 {messages.length > 0 && (
                   <div className="mt-2 max-h-28 space-y-1 overflow-y-auto rounded-lg bg-white p-2 border border-slate-100">
                     {messages.map((m) => (

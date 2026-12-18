@@ -4,6 +4,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import html
 import json
 import logging
 import os
@@ -14,6 +15,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
+from email.utils import formatdate, make_msgid, parseaddr
 from typing import Any
 
 from fastapi import Cookie, Depends, Header, HTTPException, status
@@ -96,6 +98,15 @@ _MEM_OTP_CHALLENGES: dict[str, dict[str, Any]] = {}
 _OTP_TTL_SEC = 600
 _OTP_MAX_ATTEMPTS = 5
 _EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
+# Every programme (B.Tech, M.Tech, research scholars) shares this shape: the mailbox name is the roll number.
+_STUDENT_MAILBOX_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,63}$")
+_DEMO_STUDENT = CORE_ACCOUNTS[0][0]
+_CODE_REJECTED = "Invalid or expired code. Request a new code and try again."
+_EMAIL_COPY = {
+    "login": ("sign-in", "sign in to"),
+    "signup": ("verification", "verify your campus email for"),
+    "reset": ("password reset", "reset your password for"),
+}
 log = logging.getLogger("campusbite.auth")
 
 
@@ -134,9 +145,19 @@ def smtp_status() -> dict[str, Any]:
     }
 
 
-def _hash_otp(email: str, code: str) -> str:
-    msg = f"{email.strip().lower()}:{code}".encode("utf-8")
+def _hash_otp(email: str, code: str, purpose: str = "login") -> str:
+    """Bind the code to its purpose so a sign-in code can never reset a password (or vice versa)."""
+    msg = f"{purpose}:{email.strip().lower()}:{code}".encode("utf-8")
     return hmac.new(_token_signing_key(), msg, hashlib.sha256).hexdigest()
+
+
+def is_student_email(email: str) -> bool:
+    local, _, domain = email.strip().lower().rpartition("@")
+    return bool(_STUDENT_MAILBOX_RE.match(local)) and domain in allowed_student_domains()
+
+
+def _campus_email_hint() -> str:
+    return ", ".join(f"@{d}" for d in allowed_student_domains())
 
 
 def _is_permitted_otp_email(email: str) -> bool:
@@ -151,14 +172,10 @@ def _is_permitted_otp_email(email: str) -> bool:
             ).fetchone()
             if row:
                 return True
-    at = clean.rfind("@")
-    if at < 1:
-        return False
-    domain = clean[at + 1 :]
-    return domain in allowed_student_domains()
+    return is_student_email(clean)
 
 
-def _send_smtp_email(to_email: str, code: str) -> None:
+def _send_smtp_email(to_email: str, code: str, purpose: str = "login") -> None:
     cfg = smtp_status()
     host = _env_value("SMTP_HOST")
     port = int(_env_value("SMTP_PORT", "587") or 587)
@@ -178,13 +195,25 @@ def _send_smtp_email(to_email: str, code: str) -> None:
             detail="Real SMTP email is not configured. Set SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, and SMTP_FROM in backend/.env to deliver OTPs to your actual inbox.",
         )
 
+    label, action = _EMAIL_COPY[purpose]
+    ignore = "If you did not request this code, ignore this email. Never share it with anyone."
     msg = EmailMessage()
-    msg["Subject"] = f"Your Campus Connect Sign-In OTP: {code}"
+    msg["Subject"] = f"Your Campus Connect {label} code: {code}"
     msg["From"] = sender
     msg["To"] = to_email
+    # Outlook / Microsoft 365 junk filtering penalises mail without these two headers.
+    msg["Date"] = formatdate(localtime=True)
+    msg["Message-ID"] = make_msgid(domain=parseaddr(sender)[1].rpartition("@")[2] or None)
     msg.set_content(
-        f"Your Campus Connect (Amrita Ettimadai) one-time sign-in code is: {code}\n\n"
-        "This code expires in 10 minutes. If you did not request this code, ignore this email."
+        f"Use this code to {action} Campus Connect (Amrita Ettimadai): {code}\n\n"
+        f"It expires in 10 minutes. {ignore}"
+    )
+    msg.add_alternative(
+        '<div style="font-family:Segoe UI,Arial,sans-serif;color:#02060c">'
+        f"<p>Use this code to {html.escape(action)} Campus Connect (Amrita Ettimadai):</p>"
+        f'<p style="font-size:28px;font-weight:700;letter-spacing:6px">{code}</p>'
+        f"<p>It expires in 10 minutes. {ignore}</p></div>",
+        subtype="html",
     )
 
     try:
@@ -202,9 +231,12 @@ def _send_smtp_email(to_email: str, code: str) -> None:
                 if user and password:
                     client.login(user, password)
                 client.send_message(msg)
+    except smtplib.SMTPAuthenticationError as exc:
+        log.exception("SMTP sign-in rejected by %s", host)
+        raise HTTPException(status_code=502, detail="The mail server rejected this app's SMTP sign-in. Check SMTP_USER and SMTP_PASSWORD.") from exc
     except Exception as exc:
-        log.exception("SMTP OTP delivery failed for %s: %s", to_email, exc)
-        raise HTTPException(status_code=502, detail=f"Could not deliver OTP email via SMTP: {exc}") from exc
+        log.exception("SMTP delivery failed for %s", to_email)
+        raise HTTPException(status_code=502, detail="Could not deliver the email. Try again in a minute.") from exc
 
 
 def _store_otp_challenge(email: str, code_hash: str) -> None:
@@ -232,115 +264,198 @@ def _store_otp_challenge(email: str, code_hash: str) -> None:
         }
 
 
-def _issue_session_for_email(email: str) -> tuple[str, Account]:
-    clean = email.strip().lower()
-    if is_db_enabled():
-        with get_conn() as conn:
-            row = conn.execute(
-                """
-                SELECT credential, email, name, role, canteens, rider_id, is_active
-                FROM users
-                WHERE LOWER(email) = LOWER(%s)
-                LIMIT 1
-                """,
-                (clean,),
-            ).fetchone()
-            if not row:
-                cred = clean.split("@", 1)[0].upper()
-                row = conn.execute(
-                    """
-                    INSERT INTO users (credential, email, name, role, canteens, rider_id)
-                    VALUES (%s, %s, %s, 'STUDENT', '{}', NULL)
-                    ON CONFLICT (credential) DO UPDATE SET email = EXCLUDED.email
-                    RETURNING credential, email, name, role, canteens, rider_id, is_active
-                    """,
-                    (cred, clean, f"Student {cred}"),
-                ).fetchone()
-            if not row or not row["is_active"]:
-                raise HTTPException(status_code=403, detail="Account is disabled")
-            token = secrets.token_urlsafe(32)
-            expires_at = datetime.now(timezone.utc) + timedelta(days=7)
-            conn.execute(
-                "INSERT INTO sessions (token_hash, user_credential, expires_at) VALUES (%s, %s, %s)",
-                (hash_session_token(token), row["credential"], expires_at),
-            )
-            conn.commit()
-        return token, _row_to_account(row)
+def _new_student_row(email: str) -> dict[str, Any]:
+    cred = email.split("@", 1)[0].upper()
+    return {
+        "credential": cred,
+        "email": email,
+        "name": f"Student {cred}",
+        "role": "STUDENT",
+        "canteens": (),
+        "rider_id": None,
+        "password_hash": None,
+        "is_active": True,
+    }
 
-    row = next((u for u in _MEM_USERS.values() if (u.get("email") or "").lower() == clean), None)
+
+def _usable_row(row: dict[str, Any] | None) -> dict[str, Any]:
     if not row:
-        cred = clean.split("@", 1)[0].upper()
-        row = {
-            "credential": cred,
-            "email": clean,
-            "name": f"Student {cred}",
-            "role": "STUDENT",
-            "canteens": (),
-            "rider_id": None,
-            "password_hash": None,
-            "is_active": True,
-        }
-        _MEM_USERS[cred.lower()] = row
+        raise HTTPException(status_code=409, detail="That roll number is already linked to a different email. Contact campus support.")
     if not row["is_active"]:
         raise HTTPException(status_code=403, detail="Account is disabled")
+    return row
+
+
+def _db_account_for_email(conn: Any, email: str) -> dict[str, Any]:
+    """Return the user row for a verified email, creating a student row on first use."""
+    columns = "credential, email, name, role, canteens, rider_id, password_hash, is_active"
+    row = conn.execute(f"SELECT {columns} FROM users WHERE LOWER(email) = %s LIMIT 1", (email,)).fetchone()
+    if not row and is_student_email(email):
+        fresh = _new_student_row(email)
+        # Never adopt an existing credential: "mc@<student domain>" must not become the MC canteen account.
+        row = conn.execute(
+            f"""
+            INSERT INTO users (credential, email, name, role, canteens, rider_id)
+            SELECT %s, %s, %s, 'STUDENT', '{{}}', NULL
+            WHERE NOT EXISTS (SELECT 1 FROM users WHERE LOWER(credential) = LOWER(%s))
+            ON CONFLICT DO NOTHING
+            RETURNING {columns}
+            """,
+            (fresh["credential"], email, fresh["name"], fresh["credential"]),
+        ).fetchone()
+    return _usable_row(row)
+
+
+def _mem_user_by_email(email: str) -> dict[str, Any] | None:
+    return next((u for u in _MEM_USERS.values() if (u.get("email") or "").lower() == email), None)
+
+
+def _mem_account_for_email(email: str) -> dict[str, Any]:
+    row = _mem_user_by_email(email)
+    if not row and is_student_email(email):
+        fresh = _new_student_row(email)
+        if fresh["credential"].lower() not in _MEM_USERS:
+            row = _MEM_USERS[fresh["credential"].lower()] = fresh
+    return _usable_row(row)
+
+
+def _insert_db_session(conn: Any, credential: str) -> str:
+    token = secrets.token_urlsafe(32)
+    conn.execute(
+        "INSERT INTO sessions (token_hash, user_credential, expires_at) VALUES (%s, %s, %s)",
+        (hash_session_token(token), credential, datetime.now(timezone.utc) + timedelta(days=7)),
+    )
+    return token
+
+
+def _open_mem_session(row: dict[str, Any]) -> tuple[str, Account]:
     account = _row_to_account(row)
     token = _sign_account_token(account)
     SESSIONS[token] = account
     return token, account
 
 
-async def request_email_otp(email: str) -> dict[str, str]:
+def _issue_session_for_email(email: str) -> tuple[str, Account]:
+    if is_db_enabled():
+        with get_conn() as conn:
+            row = _db_account_for_email(conn, email)
+            token = _insert_db_session(conn, row["credential"])
+            conn.commit()
+        return token, _row_to_account(row)
+    return _open_mem_session(_mem_account_for_email(email))
+
+
+def _account_has_password(email: str) -> bool:
+    if is_db_enabled():
+        with get_conn() as conn:
+            row = conn.execute("SELECT password_hash FROM users WHERE LOWER(email) = %s LIMIT 1", (email,)).fetchone()
+    else:
+        row = _mem_user_by_email(email)
+    return bool(row and row["password_hash"])
+
+
+async def _run_auth(fn: Any, *args: Any) -> Any:
+    return await run_db(fn, *args) if is_db_enabled() else fn(*args)
+
+
+async def request_email_otp(email: str, purpose: str = "login") -> dict[str, str]:
     clean = email.strip().lower()
     if not _EMAIL_RE.match(clean):
         raise HTTPException(status_code=422, detail="Enter a valid email address")
-    if not _is_permitted_otp_email(clean):
-        domains = ", ".join(f"@{d}" for d in allowed_student_domains())
-        raise HTTPException(status_code=403, detail=f"Use an approved campus email ({domains}) or provisioned staff email.")
+    if purpose == "signup":
+        if not is_student_email(clean):
+            raise HTTPException(status_code=403, detail=f"Sign up with your campus email ({_campus_email_hint()}).")
+        if await _run_auth(_account_has_password, clean):
+            raise HTTPException(status_code=409, detail="This email already has an account. Sign in, or use Forgot password.")
+    elif not await _run_auth(_is_permitted_otp_email, clean):
+        raise HTTPException(status_code=403, detail=f"Use an approved campus email ({_campus_email_hint()}) or provisioned staff email.")
     code = f"{secrets.randbelow(900000) + 100000:06d}"
-    code_hash = _hash_otp(clean, code)
-    await asyncio.to_thread(_send_smtp_email, clean, code)
+    await asyncio.to_thread(_send_smtp_email, clean, code, purpose)
+    await _run_auth(_store_otp_challenge, clean, _hash_otp(clean, code, purpose))
+    return {"message": f"A 6-digit code was sent to {clean}. Check your Outlook inbox and Junk Email folder. It expires in 10 minutes."}
+
+
+def _consume_code(email: str, code: str, purpose: str) -> None:
+    """Validate and burn a one-time code, or raise 401."""
+    provided_hash = _hash_otp(email, code.strip(), purpose)
     if is_db_enabled():
-        await run_db(_store_otp_challenge, clean, code_hash)
-    else:
-        _store_otp_challenge(clean, code_hash)
-    return {"message": f"A 6-digit OTP was sent to {clean}. Check your email inbox."}
+        with get_conn() as conn:
+            # Count the attempt first, in one statement, so parallel guesses cannot skip the limit.
+            row = conn.execute(
+                """
+                UPDATE auth_otp_challenges SET attempts = attempts + 1
+                WHERE email = %s AND expires_at > now() AND attempts < %s
+                RETURNING code_hash
+                """,
+                (email, _OTP_MAX_ATTEMPTS),
+            ).fetchone()
+            valid = bool(row) and hmac.compare_digest(row["code_hash"], provided_hash)
+            if valid:
+                conn.execute("DELETE FROM auth_otp_challenges WHERE email = %s", (email,))
+            conn.commit()
+        if not valid:
+            raise HTTPException(status_code=401, detail=_CODE_REJECTED)
+        return
+
+    challenge = _MEM_OTP_CHALLENGES.get(email)
+    if not challenge or challenge["expires_at"] <= time.time() or challenge["attempts"] >= _OTP_MAX_ATTEMPTS:
+        raise HTTPException(status_code=401, detail=_CODE_REJECTED)
+    if not hmac.compare_digest(challenge["code_hash"], provided_hash):
+        challenge["attempts"] += 1
+        raise HTTPException(status_code=401, detail=_CODE_REJECTED)
+    _MEM_OTP_CHALLENGES.pop(email, None)
 
 
 def _verify_email_otp_sync(email: str, code: str) -> tuple[str, Account]:
     clean = email.strip().lower()
     if not _is_permitted_otp_email(clean):
         raise HTTPException(status_code=403, detail="Email is not authorized")
-    provided_hash = _hash_otp(clean, code.strip())
-
-    if is_db_enabled():
-        with get_conn() as conn:
-            row = conn.execute(
-                "SELECT code_hash, attempts FROM auth_otp_challenges WHERE email = %s AND expires_at > now() LIMIT 1",
-                (clean,),
-            ).fetchone()
-            if not row or row["attempts"] >= _OTP_MAX_ATTEMPTS or not hmac.compare_digest(row["code_hash"], provided_hash):
-                if row:
-                    conn.execute("UPDATE auth_otp_challenges SET attempts = attempts + 1 WHERE email = %s", (clean,))
-                    conn.commit()
-                raise HTTPException(status_code=401, detail="Invalid or expired OTP code. Request a new code and try again.")
-            conn.execute("DELETE FROM auth_otp_challenges WHERE email = %s", (clean,))
-            conn.commit()
-        return _issue_session_for_email(clean)
-
-    challenge = _MEM_OTP_CHALLENGES.get(clean)
-    if not challenge or challenge["expires_at"] <= time.time() or challenge["attempts"] >= _OTP_MAX_ATTEMPTS:
-        raise HTTPException(status_code=401, detail="Invalid or expired OTP code. Request a new code and try again.")
-    if not hmac.compare_digest(challenge["code_hash"], provided_hash):
-        challenge["attempts"] += 1
-        raise HTTPException(status_code=401, detail="Invalid or expired OTP code. Request a new code and try again.")
-    _MEM_OTP_CHALLENGES.pop(clean, None)
+    _consume_code(clean, code, "login")
     return _issue_session_for_email(clean)
 
 
 async def verify_email_otp(email: str, code: str) -> tuple[str, Account]:
+    return await _run_auth(_verify_email_otp_sync, email, code)
+
+
+def _revoke_mem_sessions(row: dict[str, Any]) -> None:
+    row["tokens_valid_after"] = time.time()
+    for token in [t for t, acc in SESSIONS.items() if acc.credential == row["credential"]]:
+        SESSIONS.pop(token, None)
+
+
+def _set_password_with_code_sync(email: str, code: str, password: str, name: str | None) -> tuple[str, Account]:
+    """Finish sign-up (``name`` given) or a password reset. Both end every older session."""
+    clean = email.strip().lower()
+    signup = name is not None
+    if signup and _account_has_password(clean):
+        raise HTTPException(status_code=409, detail="This email already has an account. Sign in, or use Forgot password.")
+    _consume_code(clean, code, "signup" if signup else "reset")
+    pw_hash = hash_password(password)
     if is_db_enabled():
-        return await run_db(_verify_email_otp_sync, email, code)
-    return _verify_email_otp_sync(email, code)
+        with get_conn() as conn:
+            row = _db_account_for_email(conn, clean)
+            row = {**row, "name": name or row["name"]}
+            conn.execute(
+                "UPDATE users SET password_hash = %s, name = %s WHERE credential = %s",
+                (pw_hash, row["name"], row["credential"]),
+            )
+            conn.execute("DELETE FROM sessions WHERE user_credential = %s", (row["credential"],))
+            token = _insert_db_session(conn, row["credential"])
+            conn.commit()
+        return token, _row_to_account(row)
+    row = _mem_account_for_email(clean)
+    row.update(password_hash=pw_hash, name=name or row["name"])
+    _revoke_mem_sessions(row)
+    return _open_mem_session(row)
+
+
+async def register_student(name: str, email: str, password: str, code: str) -> tuple[str, Account]:
+    return await _run_auth(_set_password_with_code_sync, email, code, password, name.strip())
+
+
+async def reset_password(email: str, code: str, password: str) -> tuple[str, Account]:
+    return await _run_auth(_set_password_with_code_sync, email, code, password, None)
 
 
 def _token_signing_key() -> bytes:
@@ -363,6 +478,7 @@ def _sign_account_token(account: Account) -> str:
         "canteens": list(account.canteens),
         "rider_id": account.rider_id,
         "email": account.email,
+        "iat": time.time(),
         "exp": int(time.time()) + _TOKEN_TTL_SEC,
         "nonce": secrets.token_hex(8),
     }
@@ -387,6 +503,9 @@ def _verify_account_token(token: str) -> Account | None:
         data = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
         if int(data.get("exp", 0)) < int(time.time()):
             return None
+        user = _MEM_USERS.get(str(data["credential"]).lower())
+        if user and float(data.get("iat", 0)) < user.get("tokens_valid_after", 0):
+            return None
         return Account(
             credential=str(data["credential"]),
             role=Role(data["role"]),
@@ -410,6 +529,24 @@ def _row_to_account(row: dict[str, Any]) -> Account:
     )
 
 
+def _check_password(row: dict[str, Any], password: str | None) -> None:
+    stored = row["password_hash"]
+    if stored:
+        if not password or not verify_password(password, stored):
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid password for this account")
+        return
+    if row["role"] == "STUDENT":
+        demo_password = _env_value("DEMO_STUDENT_PASSWORD") if row["credential"] == _DEMO_STUDENT else ""
+        if demo_password and hmac.compare_digest((password or "").encode(), demo_password.encode()):
+            return
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="No password is set for this account yet. Choose Sign Up to verify your campus email and create one.",
+        )
+    if enforce_staff_passwords():
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Password login is required for staff accounts; set a password or sign in via Email OTP.")
+
+
 def _db_login(credential: str, password: str | None) -> tuple[str, Account]:
     key = credential.strip()
     with get_conn() as conn:
@@ -424,37 +561,20 @@ def _db_login(credential: str, password: str | None) -> tuple[str, Account]:
         ).fetchone()
         if not row or not row["is_active"]:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Account not found. Check your roll number or register first.")
-        if row["password_hash"]:
-            if not password or not verify_password(password, row["password_hash"]):
-                raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid password for this account")
-        elif enforce_staff_passwords() and row["role"] != "STUDENT":
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Password login is required for staff accounts; set a password or sign in via Email OTP.")
-        token = secrets.token_urlsafe(32)
-        token_hash = hash_session_token(token)
-        expires_at = datetime.now(timezone.utc) + timedelta(days=7)
+        _check_password(row, password)
         conn.execute("DELETE FROM sessions WHERE expires_at <= now()")
-        conn.execute(
-            "INSERT INTO sessions (token_hash, user_credential, expires_at) VALUES (%s, %s, %s)",
-            (token_hash, row["credential"], expires_at),
-        )
+        token = _insert_db_session(conn, row["credential"])
         conn.commit()
     return token, _row_to_account(row)
 
 
 def _mem_login(credential: str, password: str | None) -> tuple[str, Account]:
     key = credential.strip().lower()
-    row = _MEM_USERS.get(key) or next((u for u in _MEM_USERS.values() if (u.get("email") or "").lower() == key), None)
+    row = _MEM_USERS.get(key) or _mem_user_by_email(key)
     if not row or not row["is_active"]:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Account not found. Check your credential or register first.")
-    if row["password_hash"]:
-        if not password or not verify_password(password, row["password_hash"]):
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid password for this account")
-    elif enforce_staff_passwords() and row["role"] != "STUDENT":
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Password login is required for staff accounts; set a password or sign in via Email OTP.")
-    account = _row_to_account(row)
-    token = _sign_account_token(account)
-    SESSIONS[token] = account
-    return token, account
+    _check_password(row, password)
+    return _open_mem_session(row)
 
 
 def login_sync(credential: str, password: str | None = None) -> tuple[str, Account]:
@@ -467,65 +587,6 @@ async def login(credential: str, password: str | None = None) -> tuple[str, Acco
     if is_db_enabled():
         return await run_db(_db_login, credential, password)
     return _mem_login(credential, password)
-
-
-def _db_register_student(credential: str, name: str, email: str, password: str) -> tuple[str, Account]:
-    cred_clean = credential.strip().upper()
-    email_clean = email.strip().lower()
-    name_clean = name.strip()
-    pw_hash = hash_password(password)
-    with get_conn() as conn:
-        dup = conn.execute(
-            "SELECT credential FROM users WHERE LOWER(credential) = LOWER(%s) OR LOWER(email) = LOWER(%s) LIMIT 1",
-            (cred_clean, email_clean),
-        ).fetchone()
-        if dup:
-            raise HTTPException(status_code=409, detail="An account with that roll number or email already exists")
-        row = conn.execute(
-            """
-            INSERT INTO users (credential, email, name, role, canteens, rider_id, password_hash)
-            VALUES (%s, %s, %s, 'STUDENT', '{}', NULL, %s)
-            RETURNING credential, email, name, role, canteens, rider_id
-            """,
-            (cred_clean, email_clean, name_clean, pw_hash),
-        ).fetchone()
-        token = secrets.token_urlsafe(32)
-        expires_at = datetime.now(timezone.utc) + timedelta(days=7)
-        conn.execute(
-            "INSERT INTO sessions (token_hash, user_credential, expires_at) VALUES (%s, %s, %s)",
-            (hash_session_token(token), row["credential"], expires_at),
-        )
-        conn.commit()
-    return token, _row_to_account(row)
-
-
-def _mem_register_student(credential: str, name: str, email: str, password: str) -> tuple[str, Account]:
-    cred_clean = credential.strip().upper()
-    email_clean = email.strip().lower()
-    if cred_clean.lower() in _MEM_USERS or any((u.get("email") or "").lower() == email_clean for u in _MEM_USERS.values()):
-        raise HTTPException(status_code=409, detail="An account with that roll number or email already exists")
-    row = {
-        "credential": cred_clean,
-        "email": email_clean,
-        "name": name.strip(),
-        "role": "STUDENT",
-        "canteens": (),
-        "rider_id": None,
-        "password_hash": hash_password(password),
-        "is_active": True,
-    }
-    _MEM_USERS[cred_clean.lower()] = row
-    account = _row_to_account(row)
-    ACCOUNTS[cred_clean] = account
-    token = _sign_account_token(account)
-    SESSIONS[token] = account
-    return token, account
-
-
-async def register_student(credential: str, name: str, email: str, password: str) -> tuple[str, Account]:
-    if is_db_enabled():
-        return await run_db(_db_register_student, credential, name, email, password)
-    return _mem_register_student(credential, name, email, password)
 
 
 def resolve_session_sync(token: str) -> Account | None:
@@ -596,6 +657,21 @@ async def set_account_password(account: Account, new_password: str) -> None:
         row["password_hash"] = pw_hash
     if is_db_enabled():
         await run_db(_set_password_sync, account.credential, pw_hash)
+
+
+def _current_password_ok(credential: str, password: str | None) -> bool:
+    if is_db_enabled():
+        with get_conn() as conn:
+            row = conn.execute("SELECT password_hash FROM users WHERE credential = %s", (credential,)).fetchone()
+    else:
+        row = _MEM_USERS.get(credential.lower())
+    stored = row["password_hash"] if row else None
+    return not stored or bool(password and verify_password(password, stored))
+
+
+async def require_current_password(account: Account, password: str | None) -> None:
+    if not await _run_auth(_current_password_ok, account.credential, password):
+        raise HTTPException(status_code=403, detail="Current password is incorrect")
 
 
 def extract_session_token(authorization: str | None, cookie_token: str | None) -> str | None:

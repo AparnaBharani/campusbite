@@ -8,6 +8,7 @@ import {
   getCoupons,
   getDispatchUtilization,
   getMenu,
+  getNextOrderPrediction,
   getOffers,
   getProfileSummary,
   getRecommendations,
@@ -34,6 +35,7 @@ import type {
   FleetUtilization,
   LiveSnapshot,
   MenuItem,
+  NextOrderPrediction,
   Order,
   OrderReview,
   PaymentOrderSession,
@@ -150,6 +152,7 @@ export default function StudentDashboard({ session, orders, campus, live, navSig
   const [menuLoading, setMenuLoading] = useState(true);
   const [recommendations, setRecommendations] = useState<RecommendationItem[]>([]);
   const [recsLoading, setRecsLoading] = useState(true);
+  const [nextOrder, setNextOrder] = useState<NextOrderPrediction | null>(null);
   const [coupons, setCoupons] = useState<Coupon[]>([]);
   const [profile, setProfile] = useState<ProfileSummary | null>(null);
   const [reviewsByOrderId, setReviewsByOrderId] = useState<Record<string, OrderReview>>({});
@@ -277,6 +280,7 @@ export default function StudentDashboard({ session, orders, campus, live, navSig
   useEffect(() => {
     void refreshRecommendations();
     void refreshReviews();
+    getNextOrderPrediction(session.token).then(setNextOrder).catch(() => {});
     getCoupons(session.token).then(setCoupons).catch(() => {});
     void refreshProfile();
   }, [session.token, deliveredCount, refreshProfile, refreshRecommendations, refreshReviews]);
@@ -1193,6 +1197,46 @@ export default function StudentDashboard({ session, orders, campus, live, navSig
               </div>
             </div>
           </section>
+        )}
+
+        {/* Next-order model: unlocks on the second delivered order */}
+        {nextOrder && nextOrder.orders_seen > 0 && (
+          nextOrder.ready ? nextOrder.items.length > 0 && (
+            <section aria-labelledby="next-order-title" className="mt-7 rounded-2xl border border-orange-200 bg-orange-50/60 p-4 sm:p-5">
+              <h2 id="next-order-title" className="font-display text-xl font-extrabold tracking-tight text-swiggy-ink">Your likely next order</h2>
+              <p className="mt-0.5 text-xs font-semibold text-swiggy-slate">
+                Predicted from your last {nextOrder.orders_seen} orders and the time of day
+              </p>
+              <div className="mt-4 grid gap-3 sm:grid-cols-3">
+                {nextOrder.items.map((item) => (
+                  <div key={item.id} className="flex flex-col justify-between rounded-xl border border-slate-200/80 bg-white p-3.5 shadow-card">
+                    <div>
+                      <div className="flex items-center justify-between gap-2">
+                        <h3 className="truncate text-sm font-extrabold text-swiggy-ink">{item.name}</h3>
+                        <VegBadge vegetarian={item.vegetarian} />
+                      </div>
+                      <p className="text-[11px] font-semibold text-swiggy-slate">{item.canteen} · ₹{item.price}</p>
+                      <p className="mt-1.5 text-[11px] font-bold text-swiggy-charcoal">{item.reason}</p>
+                    </div>
+                    <div className="mt-3 flex items-center justify-between">
+                      <span className="text-xs font-extrabold text-swiggy-orange">{Math.round(item.probability * 100)}% likely</span>
+                      <button
+                        type="button"
+                        onClick={() => handleItemAddClick(item)}
+                        className="rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 py-1 text-xs font-extrabold text-swiggy-green hover:bg-emerald-100"
+                      >
+                        ADD
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          ) : (
+            <p className="mt-7 rounded-xl border border-dashed border-orange-200 bg-orange-50/60 px-4 py-3 text-xs font-semibold text-swiggy-charcoal">
+              {nextOrder.orders_needed} more delivered order{nextOrder.orders_needed === 1 ? '' : 's'} and we&apos;ll start predicting what you&apos;ll want next.
+            </p>
+          )
         )}
 
         {/* Picked for This Hour / Personalized from Past Deliveries & Reviews */}

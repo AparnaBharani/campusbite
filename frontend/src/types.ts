@@ -316,6 +316,23 @@ export interface RecommendationsResponse {
   signals_used?: { delivered_orders: number; reviews: number };
   items: RecommendationItem[];
 }
+export interface NextOrderPrediction {
+  ready: boolean;
+  orders_seen: number;
+  orders_needed: number;
+  trained_on: number;
+  items: (MenuItem & { probability: number; reason: string })[];
+}
+export type CallAction = 'invite' | 'accept' | 'reject' | 'busy' | 'end' | 'offer' | 'answer' | 'ice';
+export interface CallSignal {
+  type: 'call_signal';
+  order_id: string;
+  call_id: string;
+  action: CallAction | 'unavailable' | 'handled';
+  from_name?: string;
+  detail?: string;
+  payload?: unknown;
+}
 export type CampusGeoJSON = GeoJSON.FeatureCollection<GeoJSON.Geometry, Record<string, unknown>>;
 export interface CampusMapData { center: [number, number]; roads: GeoJSON.FeatureCollection; buildings: GeoJSON.FeatureCollection; canteens: Record<string, [number, number]>; destinations: Record<string, [number, number]> }
 export interface CampusRoute { coordinates: [number, number][]; distance_m: number; eta_min: number }
