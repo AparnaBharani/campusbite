@@ -39,8 +39,6 @@ DEFAULT_MENU = [
     {"id": 20, "name": "Egg Fried Rice", "canteen": "Main Canteen", "price": 85, "category": "Meals", "vegetarian": False, "rating": 4.4, "available": True, "prep_minutes": 6},
     {"id": 21, "name": "Chicken Roll", "canteen": "IT Canteen", "price": 85, "category": "Rolls", "vegetarian": False, "rating": 4.6, "available": True, "prep_minutes": 6},
     {"id": 22, "name": "Egg Puff", "canteen": "IT Canteen", "price": 30, "category": "Snacks", "vegetarian": False, "rating": 4.5, "available": True, "prep_minutes": 3},
-    {"id": 23, "name": "Chicken Sandwich", "canteen": "MBA Canteen", "price": 75, "category": "Snacks", "vegetarian": False, "rating": 4.6, "available": True, "prep_minutes": 5},
-    {"id": 24, "name": "Pepper Chicken Noodles", "canteen": "MBA Canteen", "price": 110, "category": "Meals", "vegetarian": False, "rating": 4.5, "available": True, "prep_minutes": 8},
 ]
 
 DEFAULT_RIDERS = [

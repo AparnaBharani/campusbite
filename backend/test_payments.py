@@ -167,7 +167,7 @@ class PaymentFlowTests(unittest.IsolatedAsyncioTestCase):
                 account=student,
             )
 
-            # Up to 3 concurrent active orders are supported (e.g., food + drinks); 4th must be blocked with 409.
+            # Up to 2 orders per student per day (Item 8); 3rd non-cancelled order must be blocked with 429.
             second_concurrent = await main.create_order(
                 CreateOrderRequest(
                     canteen="IT Canteen",
@@ -176,33 +176,23 @@ class PaymentFlowTests(unittest.IsolatedAsyncioTestCase):
                 ),
                 account=student,
             )
-            third_concurrent = await main.create_order(
-                CreateOrderRequest(
-                    canteen="MBA Canteen",
-                    destination="Gargi Bhavanam",
-                    items=[OrderItemInput(item_id=3, quantity=1)],
-                ),
-                account=student,
-            )
             self.assertNotEqual(second_concurrent["id"], first["id"])
-            self.assertNotEqual(third_concurrent["id"], first["id"])
 
             with self.assertRaises(main.HTTPException) as cap_exc:
                 await main.create_order(
                     CreateOrderRequest(
-                        canteen="Main Canteen",
+                        canteen="MBA Canteen",
                         destination="Gargi Bhavanam",
-                        items=[OrderItemInput(item_id=4, quantity=1)],
+                        items=[OrderItemInput(item_id=3, quantity=1)],
                     ),
                     account=student,
                 )
-            self.assertEqual(cap_exc.exception.status_code, 409)
+            self.assertEqual(cap_exc.exception.status_code, 429)
 
-            # Free the 2 extra slots so payment & cancellation assertions continue cleanly.
+            # Free the 2nd daily slot so payment & cancellation assertions continue cleanly.
             await main.cancel_order(second_concurrent["id"], CancelOrderRequest(reason=CancelReason.STUDENT_CANCELLED), account=student)
-            await main.cancel_order(third_concurrent["id"], CancelOrderRequest(reason=CancelReason.STUDENT_CANCELLED), account=student)
 
-            # Student pays immediately while order is PLACED -> confirmed & rider dispatched right away.
+            # Student pays immediately while order is PLACED -> enters real-prep JIT Hold until marked ready, then dispatches nearest rider.
             session = await main.create_order_payment(first["id"], account=student)
             paid = await main.verify_order_payment(
                 first["id"],
@@ -216,9 +206,14 @@ class PaymentFlowTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(paid["payment_status"], "PAID")
             self.assertEqual(paid["payment_app"], "PhonePe")
-            self.assertEqual(paid["status"], OrderStatus.PREPARING_AWAITING_RIDER.value)
-            self.assertEqual(paid["rider_id"], "RIDER-01")
-            self.assertIsNotNone(main.orders[first["id"]]["otp"])
+            self.assertEqual(paid["status"], OrderStatus.PREPARING.value)
+
+            ready = await main.ready_order(first["id"], account=canteen)
+            await main.dispatch_auto_assign(main.AutoAssignRequest(force_jit=False), ACCOUNTS["Admin1"])
+            dispatched = main.orders[ready["id"]]
+            self.assertEqual(dispatched["status"], OrderStatus.PREPARING_AWAITING_RIDER.value)
+            self.assertIsNotNone(dispatched["rider_id"])
+            self.assertIsNotNone(dispatched["otp"])
 
             # Once cancelled, student can place a new order and cancel it while unpaid.
             await main.cancel_order(first["id"], CancelOrderRequest(reason=CancelReason.FOOD_OVER), account=canteen)
@@ -258,7 +253,7 @@ class PaymentFlowTests(unittest.IsolatedAsyncioTestCase):
             ),
             account=student,
         )
-        self.assertEqual(paid["status"], OrderStatus.PREPARING_AWAITING_RIDER.value)
+        self.assertEqual(paid["status"], OrderStatus.PREPARING.value)
         self.assertFalse(paid["canteen_confirmed"])
 
         acknowledged = await main.accept_order(

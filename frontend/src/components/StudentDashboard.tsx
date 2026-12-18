@@ -4,6 +4,7 @@ import {
   createOrderPayment,
   deleteAddressApi,
   getCampusLocations,
+  getCampusRouteEta,
   getCoupons,
   getDispatchUtilization,
   getMenu,
@@ -40,12 +41,14 @@ import type {
   PaymentOrderSession,
   ProfileSummary,
   RecommendationItem,
+  RouteEtaResponse,
   SearchDishResult,
   Session,
   SubmitUtrPayload,
   VerifyPaymentPayload,
 } from '../types';
 import CartDrawer, { CartPanel, type PaymentChannelChoice } from './CartDrawer';
+import CampusCalendarWidget from './CampusCalendarWidget';
 import DishCustomizeModal from './DishCustomizeModal';
 import { CanteenArtwork, FoodArtwork } from './FoodArtwork';
 import InvoiceModal from './InvoiceModal';
@@ -199,6 +202,15 @@ export default function StudentDashboard({ session, orders, campus, live, navSig
   const [pendingCheckout, setPendingCheckout] = useState<{ order: Order; paymentSession: PaymentOrderSession } | null>(null);
   const [utilization, setUtilization] = useState<FleetUtilization | null>(null);
   const [deliverySlot, setDeliverySlot] = useState<string>('SLOT_NOW');
+  const [routeEta, setRouteEta] = useState<RouteEtaResponse | null>(null);
+  const [scheduledDate, setScheduledDate] = useState<string>(() => {
+    try {
+      return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+    } catch {
+      return new Date().toISOString().slice(0, 10);
+    }
+  });
+  const [scheduledTime, setScheduledTime] = useState('');
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const mindScrollRef = useRef<HTMLDivElement>(null);
@@ -250,6 +262,20 @@ export default function StudentDashboard({ session, orders, campus, live, navSig
       .catch((err) => setError(err.message))
       .finally(() => setMenuLoading(false));
   }, []);
+
+  useEffect(() => {
+    if (canteen === 'MBA Canteen' && filters.diet === 'nonveg') {
+      setFilters((prev) => ({ ...prev, diet: 'all' }));
+    }
+  }, [canteen, filters.diet]);
+
+  useEffect(() => {
+    let cancelled = false;
+    getCampusRouteEta(canteen, destination)
+      .then((res) => { if (!cancelled) setRouteEta(res); })
+      .catch(() => { if (!cancelled) setRouteEta(null); });
+    return () => { cancelled = true; };
+  }, [canteen, destination, orders.length]);
 
   useEffect(() => {
     void refreshRecommendations();
@@ -584,16 +610,21 @@ export default function StudentDashboard({ session, orders, campus, live, navSig
     </button>
   );
 
+  const isMbaOutlet = canteen === 'MBA Canteen';
   const nonVegSlidebar = (
     <button
       type="button"
       role="switch"
-      aria-checked={filters.diet === 'nonveg'}
+      aria-checked={!isMbaOutlet && filters.diet === 'nonveg'}
+      disabled={isMbaOutlet}
+      title={isMbaOutlet ? 'MBA Canteen serves Pure Veg only' : 'Show non-vegetarian dishes only'}
       onClick={toggleNonVegSlide}
       className={`inline-flex items-center gap-2 rounded-full border px-3 py-1.5 text-xs font-extrabold transition ${
-        filters.diet === 'nonveg'
-          ? 'border-[#e43b4f] bg-rose-50 text-[#e43b4f] shadow-sm'
-          : 'border-slate-200 bg-white text-swiggy-charcoal hover:bg-slate-50'
+        isMbaOutlet
+          ? 'cursor-not-allowed border-slate-200 bg-slate-100 text-slate-400 opacity-60'
+          : filters.diet === 'nonveg'
+            ? 'border-[#e43b4f] bg-rose-50 text-[#e43b4f] shadow-sm'
+            : 'border-slate-200 bg-white text-swiggy-charcoal hover:bg-slate-50'
       }`}
     >
       <VegBadge vegetarian={false} />
@@ -731,6 +762,8 @@ export default function StudentDashboard({ session, orders, campus, live, navSig
         delivery_slot: utilization?.peak_surge_active ? deliverySlot : null,
         is_preorder: subtotal > preorderMinSubtotal && isPreorder,
         preorder_slot: subtotal > preorderMinSubtotal && isPreorder ? preorderSlot : null,
+        scheduled_date: scheduledDate || null,
+        scheduled_for: scheduledTime ? `${scheduledDate}T${scheduledTime}:00+05:30` : null,
         cooking_instructions: cookingInstructions.trim() || null,
         delivery_instructions: deliveryInstructions.trim() || null,
         no_contact_delivery: noContact,
@@ -752,6 +785,7 @@ export default function StudentDashboard({ session, orders, campus, live, navSig
     setCookingInstructions('');
     setRiderTip(0);
     setIsPreorder(false);
+    setScheduledTime('');
     setCartDrawerOpen(false);
     setFocusedActiveId(order.id);
     await Promise.all([onRefresh(), refreshProfile()]);
@@ -868,6 +902,11 @@ export default function StudentDashboard({ session, orders, campus, live, navSig
     preorderSlot,
     activeOrdersCount: activeOrders.length,
     maxConcurrentOrders: MAX_CONCURRENT_ORDERS,
+    ordersTodayCount: profile?.orders_today_count ?? 0,
+    dailyOrderLimit: profile?.daily_order_limit ?? 2,
+    scheduledDate,
+    scheduledTime,
+    routeEta,
     busy,
     onChangeDestination: (dest: string) => {
       setDestination(dest);
@@ -877,6 +916,8 @@ export default function StudentDashboard({ session, orders, campus, live, navSig
     onChangeDeliverySlot: setDeliverySlot,
     onChangeIsPreorder: setIsPreorder,
     onChangePreorderSlot: setPreorderSlot,
+    onChangeScheduledDate: setScheduledDate,
+    onChangeScheduledTime: setScheduledTime,
     onUpdateLineQty: updateLineQty,
     onChangeCouponInput: setCouponInput,
     onApplyCoupon: (code: string | null) => {
@@ -924,6 +965,9 @@ export default function StudentDashboard({ session, orders, campus, live, navSig
                   <span>📍 Drop-off: {activeLocationLabel}</span>
                   <span className="underline">GPS / Saved ({destinations.length})</span>
                 </button>
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-white/20 px-3 py-1 text-[11px] font-extrabold text-white">
+                  Daily Quota: {profile?.orders_today_count ?? 0}/{profile?.daily_order_limit ?? 2} orders today
+                </span>
                 {activeOrders.length > 0 && (
                   <button
                     type="button"
@@ -1391,7 +1435,12 @@ export default function StudentDashboard({ session, orders, campus, live, navSig
                       <h3 className="font-display text-base font-extrabold text-swiggy-ink">{name}</h3>
                       <span className="inline-flex items-center gap-1 rounded-lg bg-swiggy-green px-2 py-0.5 text-[11px] font-extrabold text-white">★ {info.avgRating}</span>
                     </div>
-                    <div className="mt-1 text-xs font-bold text-swiggy-charcoal">{info.minPrep}–{info.maxPrep} mins · ₹{meta.costForTwo} for two</div>
+                    {name === 'MBA Canteen' && (
+                      <div className="mt-1 inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-extrabold text-emerald-700 border border-emerald-200">
+                        🌿 100% Pure Veg
+                      </div>
+                    )}
+                    <div className="mt-1 text-xs font-bold text-swiggy-charcoal">{info.minPrep}–{info.maxPrep} mins prep · ₹{meta.costForTwo} for two</div>
                     <p className="mt-1 truncate text-xs text-swiggy-slate">{meta.subtitle}</p>
                   </div>
                 </button>
@@ -1407,13 +1456,20 @@ export default function StudentDashboard({ session, orders, campus, live, navSig
             <div className="rounded-3xl border border-slate-200/80 bg-white p-5 shadow-card">
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div>
-                  <div className="text-[10px] font-extrabold uppercase tracking-wider text-swiggy-orange">{currentOutletMeta.tag}</div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[10px] font-extrabold uppercase tracking-wider text-swiggy-orange">{currentOutletMeta.tag}</span>
+                    {isMbaOutlet && (
+                      <span className="rounded-full bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 text-[10px] font-extrabold text-emerald-700">
+                        🌿 100% Pure Veg Outlet
+                      </span>
+                    )}
+                  </div>
                   <h2 className="font-display text-2xl font-extrabold text-swiggy-ink">{canteen}</h2>
                   <p className="mt-0.5 text-xs font-medium text-swiggy-slate">{currentOutletMeta.subtitle}</p>
                   <div className="mt-2.5 flex flex-wrap items-center gap-3 text-xs font-bold text-swiggy-charcoal">
-                    <span>📍 {outletRoute ? `${Math.round(outletRoute.distance_m)} m away` : 'On campus'}</span>
+                    <span>📍 {routeEta ? `${Math.round(routeEta.distance_m)} m (${routeEta.avg_speed_kmh} km/h route)` : outletRoute ? `${Math.round(outletRoute.distance_m)} m away` : 'On campus'}</span>
                     <span>·</span>
-                    <span>⏱️ {currentOutletStats.minPrep + (outletRoute ? Math.ceil(outletRoute.eta_min) : 2)}–{currentOutletStats.maxPrep + (outletRoute ? Math.ceil(outletRoute.eta_min) : 4)} mins total ETA</span>
+                    <span>⏱️ {currentOutletStats.minPrep + Math.ceil(routeEta?.travel_min ?? outletRoute?.eta_min ?? 2) + (routeEta?.canteen_queue_delay_min ?? 0)}–{currentOutletStats.maxPrep + Math.ceil(routeEta?.travel_min ?? outletRoute?.eta_min ?? 4) + (routeEta?.canteen_queue_delay_min ?? 0)} mins Google-Maps ETA</span>
                     <span>·</span>
                     <span>₹{currentOutletMeta.costForTwo} for two</span>
                   </div>
@@ -1740,7 +1796,7 @@ export default function StudentDashboard({ session, orders, campus, live, navSig
                 {activeOrder ? `Order #${activeOrder.id}: ${activeOrder.canteen} → ${activeOrder.destination}` : `Route Preview: ${canteen} → ${destination}`}
               </h2>
               <p className="mt-0.5 text-xs font-semibold text-swiggy-slate">
-                {activeOrder ? describeOrderTelemetry(activeOrder, activeRider) : 'All 5 campus riders and road-snapped delivery routes stream live via WebSocket.'}
+                {activeOrder ? describeOrderTelemetry(activeOrder, activeRider) : 'Only your designated delivery partner is shown once assigned to your order.'}
               </p>
             </div>
             {activeOrder && (
@@ -1755,10 +1811,21 @@ export default function StudentDashboard({ session, orders, campus, live, navSig
             live={live}
             orders={orders}
             focusOrderId={activeOrder?.id}
+            onlyRiderId={activeOrder?.rider_id ?? null}
+            hideUnassignedRiders={true}
             previewCanteen={activeOrder ? undefined : canteen}
             previewDestination={activeOrder ? undefined : destination}
           />
         </section>
+
+        <div className="mt-8">
+          <CampusCalendarWidget
+            token={session.token}
+            title="Your Order Calendar & Schedule"
+            ordersSignal={orders.length}
+            onSelectOrder={(ord) => setTrackerId(ord.id)}
+          />
+        </div>
       </div>
 
       {/* Floating MENU Quick-Jump Button */}

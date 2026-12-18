@@ -41,6 +41,7 @@ from gps_simulator import GpsSimulator
 from load_balancer import (
     DEFAULT_WEIGHTS,
     DispatchTracker,
+    MAX_RIDER_ORDERS_PER_DAY,
     MENU_PREP_MINUTES,
     build_distance_matrix,
     compute_fleet_utilization,
@@ -119,6 +120,7 @@ from redis_cache import (
 )
 from search_engine import search_menu_items
 from store import (
+    MAX_STUDENT_ORDERS_PER_DAY,
     db_bulk_menu_availability,
     db_count_student_prior_orders,
     db_delete_menu_item,
@@ -135,13 +137,19 @@ from store import (
     db_update_menu_item,
     db_update_order,
     db_utr_exists,
+    ist_today_date,
+    parse_iso_to_ist_date,
     store_add_order_message,
     store_adjust_wallet,
+    store_count_student_orders_today,
     store_create_support_ticket,
     store_delete_address,
+    store_fetch_calendar_orders,
+    store_get_all_riders_daily_counts,
     store_get_coupon,
     store_get_order_review,
     store_get_profile,
+    store_get_rider_stats,
     store_list_addresses,
     store_list_coupons,
     store_list_order_messages,
@@ -193,9 +201,24 @@ async def persist_order(order: dict[str, Any], *, event: dict[str, Any] | None =
         await run_db(db_update_order, order, event=event)
 
 
+def _route_travel_eta_sec(canteen: str, destination: str, road_distance_m: float = 0.0) -> int:
+    if campus.graph.number_of_nodes() and canteen in campus.landmark_nodes and destination in campus.landmark_nodes:
+        try:
+            eta = campus.route_with_eta(canteen, destination)
+            return int(eta["travel_sec"])
+        except Exception:
+            pass
+    dist = float(road_distance_m or 0.0)
+    if dist <= 0:
+        return 0
+    return max(15, math.ceil(dist / (16.5 / 3.6)))
+
+
 def refresh_order_metrics() -> list[dict[str, Any]]:
     now = time.time()
     changed: list[dict[str, Any]] = []
+    dispatcher.sync_from_simulator(simulator)
+    cmap = campus if campus.graph.number_of_nodes() else None
     for order in orders.values():
         status = order["status"]
         if status in (OrderStatus.PREPARING_AWAITING_RIDER.value, OrderStatus.RIDER_AT_CANTEEN.value):
@@ -205,6 +228,7 @@ def refresh_order_metrics() -> list[dict[str, Any]]:
                 else max(0, math.ceil(order["prep_duration_sec"] - (now - deadline))) if deadline
                 else order["prep_duration_sec"]
             )
+            pickup_eta_sec = 0
             if simulator and order.get("rider_id"):
                 rider = simulator.riders.get(order["rider_id"])
                 new_rider_status = rider["status"] if rider else "RIDER_REQUESTED"
@@ -215,28 +239,35 @@ def refresh_order_metrics() -> list[dict[str, Any]]:
                     order.update(status=OrderStatus.RIDER_AT_CANTEEN.value, updated_at=now_iso())
                     changed.append(order)
                 order["pickup_remaining_meters"] = int(round(simulator.remaining_meters(order["rider_id"]))) if rider and rider["status"] == "HEADING_TO_CANTEEN" else 0
+                if rider and rider["status"] == "HEADING_TO_CANTEEN" and hasattr(simulator, "remaining_eta_sec"):
+                    pickup_eta_sec = int(simulator.remaining_eta_sec(order["rider_id"]))
             order["remaining_meters"] = int(order.get("road_distance_m", 0))
-            distance = float(order.get("road_distance_m", 0))
-            # Campus-scale ETA is calibrated to a five-minute full ride; the
-            # scooty itself moves at 1.5x so the demo route completes sooner.
-            eta_speed = max(0.1, distance / 300.0)
-            order["travel_eta_sec"] = math.ceil(distance / eta_speed) if distance else 0
+            last_mile_sec = _route_travel_eta_sec(order["canteen"], order["destination"], order.get("road_distance_m", 0))
+            order["travel_eta_sec"] = last_mile_sec + max(0, pickup_eta_sec - order["prep_remaining_sec"])
         elif status == OrderStatus.OUT_FOR_DELIVERY.value:
             order["prep_remaining_sec"] = 0
             live_speed_mps = 0.0
+            sim_eta_sec = 0
             if simulator and order.get("rider_id"):
                 rider = simulator.riders.get(order["rider_id"])
                 order["rider_status"] = rider["status"] if rider else "OUT_FOR_DELIVERY"
                 order["remaining_meters"] = int(round(simulator.remaining_meters(order["rider_id"])))
                 order["pickup_remaining_meters"] = 0
                 if rider and float(rider.get("speed_kmh") or 0) > 1.0:
-                    live_speed_mps = (float(rider["speed_kmh"]) / 3.6) * 1.5
+                    live_speed_mps = float(rider["speed_kmh"]) / 3.6
+                if hasattr(simulator, "remaining_eta_sec"):
+                    sim_eta_sec = int(simulator.remaining_eta_sec(order["rider_id"]))
                 if rider and rider["status"] == "ARRIVED_AT_HOSTEL":
                     order.update(status=OrderStatus.ARRIVED_AT_HOSTEL.value, updated_at=now_iso())
                     changed.append(order)
             remaining = float(order.get("remaining_meters", 0))
-            eta_speed = max(live_speed_mps, float(order.get("road_distance_m", 0)) / 300.0, 2.5)
-            order["travel_eta_sec"] = math.ceil(remaining / eta_speed) if remaining else 0
+            if remaining <= 0:
+                order["travel_eta_sec"] = 0
+            elif sim_eta_sec > 0:
+                order["travel_eta_sec"] = sim_eta_sec
+            else:
+                eta_speed = max(live_speed_mps, 16.5 / 3.6)
+                order["travel_eta_sec"] = math.ceil(remaining / eta_speed)
         elif status == OrderStatus.ARRIVED_AT_HOSTEL.value:
             order["prep_remaining_sec"] = 0
             order["remaining_meters"] = 0
@@ -246,9 +277,7 @@ def refresh_order_metrics() -> list[dict[str, Any]]:
             order["prep_remaining_sec"] = 0
             order["remaining_meters"] = int(order.get("road_distance_m", 0))
             order["pickup_remaining_meters"] = 0
-            distance = float(order.get("road_distance_m", 0))
-            eta_speed = max(0.1, distance / 300.0)
-            order["travel_eta_sec"] = math.ceil(distance / eta_speed) if distance else 0
+            order["travel_eta_sec"] = _route_travel_eta_sec(order["canteen"], order["destination"], order.get("road_distance_m", 0))
         elif status in (OrderStatus.PLACED.value, OrderStatus.AVAILABLE_PENDING_PAYMENT.value, OrderStatus.PREPARING.value):
             deadline = order.get("prep_started_at")
             if order.get("ready_for_pickup"):
@@ -257,7 +286,7 @@ def refresh_order_metrics() -> list[dict[str, Any]]:
                 order["prep_remaining_sec"] = max(0, math.ceil(order["prep_duration_sec"] - (now - deadline)))
             else:
                 order["prep_remaining_sec"] = order["prep_duration_sec"]
-            order["travel_eta_sec"] = 0
+            order["travel_eta_sec"] = _route_travel_eta_sec(order["canteen"], order["destination"], order.get("road_distance_m", 0))
             order["remaining_meters"] = 0
             order["pickup_remaining_meters"] = 0
         else:
@@ -265,7 +294,7 @@ def refresh_order_metrics() -> list[dict[str, Any]]:
             order["travel_eta_sec"] = 0
             order["remaining_meters"] = 0
             order["pickup_remaining_meters"] = 0
-        jit = compute_jit_status(order, dispatcher.riders, now=now)
+        jit = compute_jit_status(order, dispatcher.riders, now=now, campus_map=cmap)
         order["jit_state"] = jit["jit_badge"]
         order["jit_hold_min"] = jit["jit_hold_min"]
         order["estimated_delivery_min"] = jit["estimated_delivery_min"]
@@ -298,7 +327,7 @@ def auto_progress_demo_orders() -> list[dict[str, Any]]:
                 if order.get("is_preorder") and not order.get("ready_for_pickup"):
                     order["jit_state"] = f"Preorder Hold · {order.get('preorder_slot') or 'Scheduled'}"
                     continue
-                jit = compute_jit_status(order, dispatcher.riders, now=now)
+                jit = compute_jit_status(order, dispatcher.riders, now=now, campus_map=campus if campus.graph.number_of_nodes() else None)
                 if jit["ready_for_dispatch"]:
                     assigned = _assign_orders_with_bipartite([order])
                     changed.extend(assigned)
@@ -342,6 +371,44 @@ def auto_progress_demo_orders() -> list[dict[str, Any]]:
     return changed
 
 
+def _scoped_live_payload(
+    base: dict[str, Any],
+    account: Account,
+    account_orders: list[dict[str, Any]],
+) -> dict[str, Any]:
+    all_riders = list(base.get("riders") or [])
+    all_routes = list(base.get("routes") or [])
+    if account.role == Role.STUDENT:
+        allowed_riders = {
+            o["rider_id"]
+            for o in account_orders
+            if o.get("rider_id") and o.get("status") not in (OrderStatus.DELIVERED.value, OrderStatus.CANCELLED.value)
+        }
+        scoped_riders = [r for r in all_riders if r.get("id") in allowed_riders]
+        scoped_routes = [rt for rt in all_routes if rt.get("rider_id") in allowed_riders]
+    elif account.role == Role.RIDER:
+        scoped_riders = [r for r in all_riders if r.get("id") == account.rider_id]
+        scoped_routes = [rt for rt in all_routes if rt.get("rider_id") == account.rider_id]
+    elif account.role == Role.CANTEEN:
+        allowed_riders = {
+            o["rider_id"]
+            for o in account_orders
+            if o.get("rider_id") and o.get("status") not in (OrderStatus.DELIVERED.value, OrderStatus.CANCELLED.value)
+        }
+        scoped_riders = [r for r in all_riders if r.get("id") in allowed_riders]
+        scoped_routes = [rt for rt in all_routes if rt.get("rider_id") in allowed_riders]
+    else:
+        scoped_riders = all_riders
+        scoped_routes = all_routes
+    return {
+        **base,
+        "riders": scoped_riders,
+        "routes": scoped_routes,
+        "orders": account_orders,
+        "menu": menu,
+    }
+
+
 async def broadcast() -> None:
     changed = auto_progress_demo_orders()
     changed.extend(refresh_order_metrics())
@@ -356,9 +423,7 @@ async def broadcast() -> None:
     stale = []
     base = simulator.snapshot() if simulator else {"type": "live", "riders": [], "routes": []}
     for socket, account in tuple(connections.items()):
-        payload = dict(base)
-        payload["orders"] = visible_orders(account)
-        payload["menu"] = menu
+        payload = _scoped_live_payload(base, account, visible_orders(account))
         try:
             await socket.send_json(payload)
         except Exception:
@@ -378,10 +443,20 @@ async def lifespan(app: FastAPI):
         active = await run_db(db_load_active_orders)
         orders.clear()
         orders.update(active)
+        daily_counts = await run_db(store_get_all_riders_daily_counts)
+    else:
+        daily_counts = store_get_all_riders_daily_counts(mem_orders=orders)
+    for rid, cnt in daily_counts.items():
+        if rid in dispatcher.riders:
+            dispatcher.riders[rid].completed_deliveries_today = cnt
+    for order in orders.values():
+        if order.get("rider_id") and order.get("status") not in (OrderStatus.DELIVERED.value, OrderStatus.CANCELLED.value):
+            dispatcher.sync_rider_from_order_assignment(order["rider_id"], order["id"])
     await asyncio.to_thread(campus.load)
     simulator = GpsSimulator(campus, broadcast)
     if orders:
         simulator.sync_active_orders(orders)
+    dispatcher.sync_from_simulator(simulator)
     simulator.start()
     yield
     if simulator:
@@ -602,6 +677,7 @@ async def get_menu(
         item
         for item in items
         if (not canteen or item["canteen"] == canteen)
+        and not (item["canteen"] == "MBA Canteen" and not bool(item.get("vegetarian", True)))
         and (vegetarian is None or bool(item.get("vegetarian", True)) == vegetarian)
         and (not category or category == "All" or item.get("category") == category)
         and (max_price is None or int(item["price"]) <= max_price)
@@ -742,6 +818,8 @@ async def create_menu_item(
     account: Account = Depends(require_role(Role.CANTEEN, Role.ADMIN)),
 ) -> dict[str, Any]:
     _assert_canteen_access(account, body.canteen)
+    if body.canteen == "MBA Canteen" and not body.vegetarian:
+        raise HTTPException(422, "MBA Canteen is a Pure Veg canteen; non-vegetarian items are not permitted.")
     if any(
         item["canteen"] == body.canteen and item["name"].strip().lower() == body.name.lower()
         for item in menu
@@ -798,6 +876,8 @@ async def update_menu_item(
     if "category" in updates:
         item["category"] = str(updates["category"]).strip()
     if "vegetarian" in updates:
+        if item["canteen"] == "MBA Canteen" and updates["vegetarian"] is False:
+            raise HTTPException(422, "MBA Canteen is a Pure Veg canteen; non-vegetarian items are not permitted.")
         item["vegetarian"] = bool(updates["vegetarian"])
     if "prep_minutes" in updates:
         item["prep_minutes"] = int(updates["prep_minutes"])
@@ -868,6 +948,34 @@ async def get_campus_locations() -> dict[str, Any]:
     }
 
 
+@app.get("/api/campus/route-eta")
+async def get_campus_route_eta(
+    origin: str = Query(min_length=2, max_length=80),
+    destination: str = Query(min_length=2, max_length=80),
+) -> dict[str, Any]:
+    if origin not in CANTEENS and origin not in DESTINATIONS:
+        raise HTTPException(422, "Unknown campus origin")
+    if destination not in CANTEENS and destination not in DESTINATIONS:
+        raise HTTPException(422, "Unknown campus destination")
+    eta = campus.route_with_eta(origin, destination)
+    queue_count = sum(
+        1
+        for o in orders.values()
+        if o.get("canteen") == origin
+        and o.get("status") in (OrderStatus.PLACED.value, OrderStatus.PREPARING.value, OrderStatus.PREPARING_AWAITING_RIDER.value)
+    )
+    return {
+        "origin": origin,
+        "destination": destination,
+        "distance_m": eta["distance_m"],
+        "travel_sec": eta["travel_sec"],
+        "travel_min": eta["travel_min"],
+        "avg_speed_kmh": eta["avg_speed_kmh"],
+        "canteen_queue_count": queue_count,
+        "canteen_queue_delay_min": min(10, queue_count * 2),
+    }
+
+
 @app.get("/api/offers")
 async def get_offers(account: Account = Depends(current_account)) -> dict[str, Any]:
     coupons = await run_db(store_list_coupons) if is_db_enabled() else store_list_coupons()
@@ -918,7 +1026,25 @@ async def preview_coupon_bill(body: CouponPreviewRequest, account: Account = Dep
 async def get_profile_summary(account: Account = Depends(current_account)) -> dict[str, Any]:
     profile = await run_db(store_get_profile, account.credential) if is_db_enabled() else store_get_profile(account.credential)
     addresses = await run_db(store_list_addresses, account.credential) if is_db_enabled() else store_list_addresses(account.credential)
-    return {**profile, "saved_addresses": addresses}
+    extra: dict[str, Any] = {}
+    if account.role == Role.STUDENT:
+        orders_today = (
+            await run_db(store_count_student_orders_today, account.credential)
+            if is_db_enabled()
+            else store_count_student_orders_today(account.credential, mem_orders=orders)
+        )
+        extra.update(
+            orders_today_count=orders_today,
+            daily_order_limit=MAX_STUDENT_ORDERS_PER_DAY,
+            orders_remaining_today=max(0, MAX_STUDENT_ORDERS_PER_DAY - orders_today),
+        )
+    elif account.role == Role.RIDER and account.rider_id:
+        extra["rider_stats"] = (
+            await run_db(store_get_rider_stats, account.rider_id)
+            if is_db_enabled()
+            else store_get_rider_stats(account.rider_id, mem_orders=orders)
+        )
+    return {**profile, "saved_addresses": addresses, **extra}
 
 
 @app.post("/api/profile/campus-one")
@@ -980,8 +1106,30 @@ async def get_orders(account: Account = Depends(current_account)) -> list[dict[s
     return merged
 
 
+@app.get("/api/orders/calendar")
+async def get_order_calendar(
+    date: str | None = Query(default=None, max_length=16),
+    account: Account = Depends(current_account),
+) -> dict[str, Any]:
+    return (
+        await run_db(store_fetch_calendar_orders, account, target_date=date, mem_orders=orders)
+        if is_db_enabled()
+        else store_fetch_calendar_orders(account, target_date=date, mem_orders=orders)
+    )
+
+
 @app.post("/api/orders")
 async def create_order(body: CreateOrderRequest, account: Account = Depends(require_role(Role.STUDENT))) -> dict[str, Any]:
+    orders_today = (
+        await run_db(store_count_student_orders_today, account.credential)
+        if is_db_enabled()
+        else store_count_student_orders_today(account.credential, mem_orders=orders)
+    )
+    if orders_today >= MAX_STUDENT_ORDERS_PER_DAY:
+        raise HTTPException(
+            429,
+            f"Daily order limit reached: students can place up to {MAX_STUDENT_ORDERS_PER_DAY} orders per day.",
+        )
     terminal_statuses = (OrderStatus.DELIVERED.value, OrderStatus.CANCELLED.value)
     active_orders = [
         item for item in orders.values()
@@ -1020,6 +1168,8 @@ async def create_order(body: CreateOrderRequest, account: Account = Depends(requ
                 "addons": resolved_addons,
             }
         )
+    if body.canteen == "MBA Canteen" and any(not bool(item.get("vegetarian", True)) for item in selected):
+        raise HTTPException(422, "MBA Canteen is Pure Veg only; non-vegetarian items are not allowed.")
 
     profile = await run_db(store_get_profile, account.credential) if is_db_enabled() else store_get_profile(account.credential)
     coupon = (await run_db(store_get_coupon, body.coupon_code) if is_db_enabled() else store_get_coupon(body.coupon_code)) if body.coupon_code else None
@@ -1059,6 +1209,21 @@ async def create_order(body: CreateOrderRequest, account: Account = Depends(requ
         if chosen_slot not in PREORDER_SLOTS:
             raise HTTPException(422, "Select a valid campus preorder window")
         preorder_slot = chosen_slot
+
+    today_ist = ist_today_date()
+    if body.scheduled_date:
+        parsed_sched = parse_iso_to_ist_date(body.scheduled_date)
+        if not parsed_sched or parsed_sched < today_ist:
+            raise HTTPException(422, "Choose today or an upcoming calendar date")
+        scheduled_date_str = parsed_sched.isoformat()
+    elif body.scheduled_for:
+        parsed_for = parse_iso_to_ist_date(body.scheduled_for)
+        if not parsed_for or parsed_for < today_ist:
+            raise HTTPException(422, "Choose today or an upcoming scheduled date/time")
+        scheduled_date_str = parsed_for.isoformat()
+    else:
+        scheduled_date_str = today_ist.isoformat()
+    scheduled_for_str = (body.scheduled_for or "").strip() or None
 
     covered_by_wallet = wallet_used > 0 and bill["to_pay"] == 0
     order = {
@@ -1122,6 +1287,9 @@ async def create_order(body: CreateOrderRequest, account: Account = Depends(requ
         "remaining_meters": 0,
         "pickup_remaining_meters": 0,
         "road_distance_m": 0,
+        "delivered_at": None,
+        "scheduled_date": scheduled_date_str,
+        "scheduled_for": scheduled_for_str,
         "created_at": timestamp,
         "updated_at": timestamp,
     }
@@ -1196,12 +1364,15 @@ async def cancel_order(order_id: str, body: CancelOrderRequest, account: Account
 def _assign_orders_with_bipartite(target_orders: list[dict[str, Any]], *, allow_batching: bool = True) -> list[dict[str, Any]]:
     if not simulator or not target_orders:
         return []
+    dispatcher.sync_from_simulator(simulator)
+    cmap = campus if campus.graph.number_of_nodes() else None
     result = solve_min_cost_bipartite_matching(
         target_orders,
         dispatcher.riders,
         dispatcher.weights,
         all_orders=orders,
         allow_batching=allow_batching,
+        campus_map=cmap,
     )
     dispatcher.last_cost_matrix = result["cost_matrix"]
     assigned_orders: list[dict[str, Any]] = []
@@ -1227,6 +1398,7 @@ def _assign_orders_with_bipartite(target_orders: list[dict[str, Any]], *, allow_
             dispatcher.sync_rider_from_order_assignment(rider_id, oid)
             otp = order.get("otp") or new_delivery_otp()
             distance = simulator.route_distance(order["canteen"], order["destination"])
+            initial_eta_sec = _route_travel_eta_sec(order["canteen"], order["destination"], distance)
             now_ts = time.time()
             order.update(
                 status=OrderStatus.PREPARING_AWAITING_RIDER.value,
@@ -1240,7 +1412,7 @@ def _assign_orders_with_bipartite(target_orders: list[dict[str, Any]], *, allow_
                 batch_size=len(order_ids),
                 batched_with=[other for other in order_ids if other != oid],
                 road_distance_m=int(round(distance)),
-                travel_eta_sec=300,
+                travel_eta_sec=initial_eta_sec,
                 updated_at=now_iso(),
             )
             dispatcher.emit_event(
@@ -1257,13 +1429,25 @@ def _assign_orders_with_bipartite(target_orders: list[dict[str, Any]], *, allow_
 def _dispatch_paid_order(order: dict[str, Any], *, fast_demo: bool = False) -> None:
     if not simulator:
         raise HTTPException(503, "Rider dispatch is starting; try again shortly")
+    dispatcher.sync_from_simulator(simulator)
     now_ts = time.time()
     prep_duration_sec = order["prep_duration_sec"]
     prep_minutes = order["prep_minutes"]
-    if fast_demo:
-        demo_sec = max(5, int(os.environ.get("DEMO_PREP_SECONDS", "12")))
+    env_demo = os.environ.get("DEMO_PREP_SECONDS", "").strip()
+    if fast_demo and env_demo:
+        demo_sec = max(5, int(env_demo))
         prep_duration_sec = demo_sec
         prep_minutes = max(1, math.ceil(demo_sec / 60))
+    elif not order.get("canteen_confirmed"):
+        active_queue = sum(
+            1
+            for o in orders.values()
+            if o["id"] != order["id"]
+            and o["canteen"] == order["canteen"]
+            and o["status"] in (OrderStatus.PLACED.value, OrderStatus.PREPARING.value, OrderStatus.PREPARING_AWAITING_RIDER.value)
+        )
+        prep_minutes = int(order["prep_minutes"]) + min(10, active_queue * 2)
+        prep_duration_sec = prep_minutes * 60
     order.update(
         prep_minutes=prep_minutes,
         prep_duration_sec=prep_duration_sec,
@@ -1271,7 +1455,12 @@ def _dispatch_paid_order(order: dict[str, Any], *, fast_demo: bool = False) -> N
         prep_remaining_sec=0 if order.get("ready_for_pickup") else prep_duration_sec,
         updated_at=now_iso(),
     )
-    jit = compute_jit_status(order, dispatcher.riders, now=now_ts)
+    jit = compute_jit_status(
+        order,
+        dispatcher.riders,
+        now=now_ts,
+        campus_map=campus if campus.graph.number_of_nodes() else None,
+    )
     order["jit_state"] = jit["jit_badge"]
     order["jit_hold_min"] = jit["jit_hold_min"]
     order["estimated_delivery_min"] = jit["estimated_delivery_min"]
@@ -1817,7 +2006,8 @@ async def verify_otp(order_id: str, body: VerifyOtpRequest, account: Account = D
             payment_id=f"COD-{order['id']}",
             payment_app="Cash on Delivery",
         )
-    order.update(status=OrderStatus.DELIVERED.value, updated_at=now_iso())
+    delivered_ts = now_iso()
+    order.update(status=OrderStatus.DELIVERED.value, delivered_at=delivered_ts, updated_at=delivered_ts)
     rid = order.get("rider_id") or account.rider_id or "RIDER-01"
     if simulator:
         simulator.release(rid, order["id"])
@@ -1826,6 +2016,37 @@ async def verify_otp(order_id: str, body: VerifyOtpRequest, account: Account = D
     await persist_order(order)
     await broadcast()
     return order_view(order, account)
+
+
+@app.get("/api/riders/me/stats")
+async def my_rider_stats(
+    date: str | None = Query(default=None, max_length=16),
+    account: Account = Depends(require_role(Role.RIDER)),
+) -> dict[str, Any]:
+    if not account.rider_id:
+        raise HTTPException(400, "Rider ID not linked to this account")
+    return (
+        await run_db(store_get_rider_stats, account.rider_id, mem_orders=orders, selected_date=date)
+        if is_db_enabled()
+        else store_get_rider_stats(account.rider_id, mem_orders=orders, selected_date=date)
+    )
+
+
+@app.get("/api/riders/{rider_id}/stats")
+async def get_rider_stats_endpoint(
+    rider_id: str,
+    date: str | None = Query(default=None, max_length=16),
+    account: Account = Depends(require_role(Role.ADMIN, Role.RIDER)),
+) -> dict[str, Any]:
+    if account.role == Role.RIDER and account.rider_id != rider_id:
+        raise HTTPException(403, "Riders can only view their own delivery statistics")
+    if rider_id not in dispatcher.riders:
+        raise HTTPException(404, "Rider not found")
+    return (
+        await run_db(store_get_rider_stats, rider_id, mem_orders=orders, selected_date=date)
+        if is_db_enabled()
+        else store_get_rider_stats(rider_id, mem_orders=orders, selected_date=date)
+    )
 
 
 @app.post("/api/orders/{order_id}/review")
@@ -1979,24 +2200,33 @@ async def dispatch_utilization(_: Account = Depends(current_account)) -> dict[st
 async def dispatch_state(_: Account = Depends(current_account)) -> dict[str, Any]:
     refresh_order_metrics()
     now = time.time()
+    cmap = campus if campus.graph.number_of_nodes() else None
     jit_by_order = {
-        oid: compute_jit_status(order, dispatcher.riders, now=now)
+        oid: compute_jit_status(order, dispatcher.riders, now=now, campus_map=cmap)
         for oid, order in orders.items()
         if order["status"] not in (OrderStatus.DELIVERED.value, OrderStatus.CANCELLED.value)
     }
-    return {
-        "riders": [
+    rider_entries = []
+    for r in dispatcher.riders.values():
+        stats = await run_db(store_get_rider_stats, r.id, mem_orders=orders) if is_db_enabled() else store_get_rider_stats(r.id, mem_orders=orders)
+        rider_entries.append(
             {
                 "id": r.id,
                 "name": r.name,
                 "coord": list(r.coord),
                 "active_orders": list(r.active_orders),
                 "completed_deliveries_today": r.completed_deliveries_today,
+                "daily_cap": MAX_RIDER_ORDERS_PER_DAY,
+                "week_count": stats["week_count"],
+                "month_count": stats["month_count"],
+                "badges": stats["badges"],
                 "available": r.available,
                 "unavailable_reason": r.unavailable_reason,
             }
-            for r in dispatcher.riders.values()
-        ],
+        )
+    return {
+        "riders": rider_entries,
+        "daily_cap": MAX_RIDER_ORDERS_PER_DAY,
         "weights": {
             "w1_first_mile": dispatcher.weights.w1_first_mile,
             "w2_active_load": dispatcher.weights.w2_active_load,
@@ -2026,7 +2256,7 @@ async def dispatch_auto_assign(
                 continue
             if order["status"] not in (OrderStatus.PLACED.value, OrderStatus.PREPARING.value, OrderStatus.PREPARING_AWAITING_RIDER.value):
                 continue
-            jit = compute_jit_status(order, dispatcher.riders, now=now)
+            jit = compute_jit_status(order, dispatcher.riders, now=now, campus_map=campus if campus.graph.number_of_nodes() else None)
             if body.force_jit or jit["ready_for_dispatch"]:
                 candidates.append(order)
 
@@ -2059,6 +2289,8 @@ async def dispatch_manual_assign(
         raise HTTPException(409, f"Rider {body.rider_id} is unavailable")
     if len(rider.active_orders) >= 2:
         raise HTTPException(409, f"{rider.name} is already carrying the max batch of 2 orders")
+    if (rider.completed_deliveries_today + len(rider.active_orders)) >= MAX_RIDER_ORDERS_PER_DAY:
+        raise HTTPException(409, f"{rider.name} has reached today's maximum limit of {MAX_RIDER_ORDERS_PER_DAY} deliveries")
     if order.get("rider_id") and order["rider_id"] != body.rider_id:
         if simulator:
             simulator.release(order["rider_id"], order["id"])
@@ -2351,7 +2583,8 @@ async def live(websocket: WebSocket) -> None:
     await websocket.accept()
     connections[websocket] = account
     try:
-        await websocket.send_json({**(simulator.snapshot() if simulator else {"type": "live", "riders": [], "routes": []}), "orders": visible_orders(account)})
+        initial_snapshot = simulator.snapshot() if simulator else {"type": "live", "riders": [], "routes": []}
+        await websocket.send_json(_scoped_live_payload(initial_snapshot, account, visible_orders(account)))
         while True:
             raw_message = await websocket.receive_text()
             try:

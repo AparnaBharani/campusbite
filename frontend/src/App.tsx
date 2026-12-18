@@ -11,7 +11,14 @@ import VoiceCallProvider from './components/VoiceCall';
 
 const SESSION_KEY = 'campus-connect-session-v1';
 function readSession(): Session | null {
-  try { return JSON.parse(sessionStorage.getItem(SESSION_KEY) ?? 'null') as Session | null; } catch { return null; }
+  try {
+    const raw = localStorage.getItem(SESSION_KEY) ?? sessionStorage.getItem(SESSION_KEY);
+    if (!raw) return null;
+    localStorage.setItem(SESSION_KEY, raw);
+    return JSON.parse(raw) as Session | null;
+  } catch {
+    return null;
+  }
 }
 const roleLabel: Record<Role, string> = { STUDENT: 'Student', CANTEEN: 'Canteen Partner', RIDER: 'Campus Rider', ADMIN: 'Admin Ops' };
 const rolePath: Record<Role, string> = { STUDENT: '/student', CANTEEN: '/canteen', RIDER: '/rider', ADMIN: '/admin' };
@@ -60,7 +67,9 @@ export default function App() {
   }, []);
 
   const saveSession = useCallback((next: Session) => {
-    sessionStorage.setItem(SESSION_KEY, JSON.stringify(next));
+    const serialized = JSON.stringify(next);
+    localStorage.setItem(SESSION_KEY, serialized);
+    sessionStorage.setItem(SESSION_KEY, serialized);
     setSession(next);
     navigate(rolePath[next.role]);
   }, [navigate]);
@@ -68,6 +77,7 @@ export default function App() {
   const logout = useCallback(() => {
     const currentRole = session?.role;
     const tok = session?.token;
+    localStorage.removeItem(SESSION_KEY);
     sessionStorage.removeItem(SESSION_KEY);
     setSession(null);
     setOrders([]);
@@ -96,6 +106,7 @@ export default function App() {
       })
       .catch((error: unknown) => {
         if (!cancelled) {
+          localStorage.removeItem(SESSION_KEY);
           sessionStorage.removeItem(SESSION_KEY);
           setSession(null);
           setOrders([]);
@@ -115,7 +126,15 @@ export default function App() {
     }
   }, [session, pathname, navigate]);
 
-  useEffect(() => { if (snapshot?.orders) setOrders(snapshot.orders); }, [snapshot]);
+  useEffect(() => {
+    if (!snapshot?.orders) return;
+    setOrders((prev) => {
+      const merged = new Map<string, Order>();
+      for (const existing of prev) merged.set(existing.id, existing);
+      for (const liveOrder of snapshot.orders) merged.set(liveOrder.id, liveOrder);
+      return Array.from(merged.values()).sort((a, b) => b.created_at.localeCompare(a.created_at));
+    });
+  }, [snapshot]);
 
   useEffect(() => {
     if (!session || connected) return;

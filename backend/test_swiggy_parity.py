@@ -153,7 +153,13 @@ class SwiggyParityTests(unittest.IsolatedAsyncioTestCase):
             cod_order = await main.pay_order_cod(order["id"], account=student)
             self.assertEqual(cod_order["payment_mode"], "cod")
             self.assertEqual(cod_order["payment_status"], "UNPAID")
-            self.assertEqual(cod_order["status"], OrderStatus.PREPARING_AWAITING_RIDER.value)
+            self.assertEqual(cod_order["status"], OrderStatus.PREPARING.value)
+
+            # Canteen marks ready -> nearest rider dispatched
+            await main.ready_order(order["id"], account=ACCOUNTS["MC"])
+            await main.dispatch_auto_assign(main.AutoAssignRequest(force_jit=False), ACCOUNTS["Admin1"])
+            assigned_rid = main.orders[order["id"]]["rider_id"] or "RIDER-01"
+            rider_account = next(a for a in ACCOUNTS.values() if a.rider_id == assigned_rid)
 
             # Customer <-> Rider masked live chat
             msg1 = await main.post_order_message(
@@ -164,7 +170,7 @@ class SwiggyParityTests(unittest.IsolatedAsyncioTestCase):
             msg2 = await main.post_order_message(
                 order["id"],
                 SendOrderMessageRequest(body="On my way, reaching in 2 mins!"),
-                account=rider,
+                account=rider_account,
             )
             msgs = await main.list_order_messages(order["id"], account=student)
             self.assertEqual(len(msgs), 2)
@@ -174,7 +180,7 @@ class SwiggyParityTests(unittest.IsolatedAsyncioTestCase):
             # Complete delivery & verify OTP -> COD settles to PAID automatically
             otp = main.orders[order["id"]]["otp"]
             main.orders[order["id"]].update(status=OrderStatus.ARRIVED_AT_HOSTEL.value, canteen_confirmed=True)
-            delivered = await main.verify_otp(order["id"], VerifyOtpRequest(otp=otp), account=rider)
+            delivered = await main.verify_otp(order["id"], VerifyOtpRequest(otp=otp), account=rider_account)
             self.assertEqual(delivered["status"], OrderStatus.DELIVERED.value)
             self.assertEqual(delivered["payment_status"], "PAID")
             self.assertEqual(delivered["payment_id"], f"COD-{order['id']}")

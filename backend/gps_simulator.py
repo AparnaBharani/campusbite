@@ -14,7 +14,7 @@ RIDER_SEEDS = [
     ("RIDER-04", "Deepak", 76.9012, 10.9043),
     ("RIDER-05", "Vikram", 76.9001, 10.9032),
 ]
-SIMULATION_SPEED_MULTIPLIER = 1.5
+SIMULATION_SPEED_MULTIPLIER = 1.0
 
 
 def _bearing(a: list[float], b: list[float]) -> float:
@@ -203,6 +203,29 @@ class GpsSimulator:
         remaining += sum(_segment_length(a, b) for a, b in zip(route[rider["route_index"]+1:], route[rider["route_index"]+2:]))
         return remaining
 
+    def remaining_eta_sec(self, rider_id: str) -> int:
+        rider = self.riders[rider_id]
+        route = rider["route"]
+        idx = rider["route_index"]
+        if len(route) < 2 or idx >= len(route) - 1 or rider.get("status") in ("AT_CANTEEN", "ARRIVED_AT_HOSTEL", "RIDER_REQUESTED"):
+            return 0
+        rem_m = self.remaining_meters(rider_id)
+        if rem_m <= 1.0:
+            return 0
+        active_speed = float(rider.get("speed_kmh") or 0.0)
+        speed_kmh = max(12.0, active_speed) if active_speed > 2.0 else 18.0
+        base_sec = rem_m / (speed_kmh / 3.6)
+        turn_delay = 0.0
+        for seg_idx in range(idx, len(route) - 2):
+            b1 = _bearing(route[seg_idx], route[seg_idx + 1])
+            b2 = _bearing(route[seg_idx + 1], route[seg_idx + 2])
+            turn = _angle_delta(b1, b2)
+            if turn >= 55.0:
+                turn_delay += 5.0
+            elif turn >= 25.0:
+                turn_delay += 2.5
+        return max(5, round(base_sec + turn_delay))
+
     def release(self, rider_id: str, order_id: str | None = None) -> None:
         rider = self.riders.get(rider_id)
         if not rider:
@@ -317,6 +340,9 @@ class GpsSimulator:
         active_routes = []
         for rider in self.riders.values():
             state = {key: rider[key] for key in ("id", "name", "status", "position", "bearing", "speed_kmh", "order_id", "route")}
+            state["purpose"] = rider.get("purpose", "PATROL")
+            state["remaining_meters"] = round(self.remaining_meters(rider["id"]), 1)
+            state["eta_sec"] = self.remaining_eta_sec(rider["id"])
             if rider.get("location_source"):
                 state["location_source"] = rider["location_source"]
             riders.append(state)

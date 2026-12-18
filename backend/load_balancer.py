@@ -63,10 +63,11 @@ RIDER_FLEET: tuple[tuple[str, str, tuple[float, float]], ...] = (
 )
 
 MAX_BATCH_CAPACITY = 2
+MAX_RIDER_ORDERS_PER_DAY = 15
 SURGE_UTILIZATION_THRESHOLD = 0.75
 BATCH_GATE_DISTANCE_THRESHOLD_M = 220.0
 BATCH_WINDOW_SECONDS = 180.0
-CAMPUS_SPEED_M_PER_MIN = 180.0  # ~10.8 km/h effective campus scooty pace
+CAMPUS_SPEED_M_PER_MIN = 250.0  # ~15 km/h effective campus road fallback speed
 
 MENU_PREP_MINUTES: dict[int, int] = {
     3: 5,   # Paneer Roll
@@ -89,17 +90,15 @@ MENU_PREP_MINUTES: dict[int, int] = {
     20: 6,  # Egg Fried Rice
     21: 6,  # Chicken Roll
     22: 3,  # Egg Puff
-    23: 5,  # Chicken Sandwich
-    24: 8,  # Pepper Chicken Noodles
 }
 
 
 @dataclass(frozen=True)
 class CostWeights:
-    w1_first_mile: float = 1.5
-    w2_active_load: float = 4.0
-    w3_fatigue: float = 2.0
-    w4_wait_time: float = 0.8
+    w1_first_mile: float = 5.0
+    w2_active_load: float = 2.5
+    w3_fatigue: float = 0.4
+    w4_wait_time: float = 0.5
 
 
 DEFAULT_WEIGHTS = CostWeights()
@@ -110,6 +109,7 @@ class RiderRuntime:
     id: str
     name: str
     coord: tuple[float, float]
+    lnglat: tuple[float, float] | None = None
     active_orders: list[str] = field(default_factory=list)
     completed_deliveries_today: int = 0
     available: bool = True
@@ -137,14 +137,41 @@ def estimate_travel_minutes(distance_m: float, speed_m_per_min: float = CAMPUS_S
     return round(max(0.5, distance_m / max(1.0, speed_m_per_min)), 2) if distance_m > 0 else 0.5
 
 
-def compute_first_mile_time(rider_coord: tuple[float, float], canteen: str, metric: str = "euclidean") -> float:
-    canteen_coord = resolve_coord(canteen)
+def compute_first_mile_time(
+    rider_coord: tuple[float, float],
+    canteen: str,
+    metric: str = "euclidean",
+    *,
+    rider_lnglat: tuple[float, float] | None = None,
+    campus_map: Any = None,
+) -> float:
+    canonical = CANTEEN_ALIASES.get(canteen, canteen)
+    if campus_map is not None and rider_lnglat is not None:
+        try:
+            eta = campus_map.route_with_eta_from_coord(rider_lnglat, canonical)
+            return float(eta["travel_min"])
+        except Exception:
+            pass
+    canteen_coord = resolve_coord(canonical)
     dist = calculate_distance(rider_coord, canteen_coord, metric=metric)
     return estimate_travel_minutes(dist)
 
 
-def compute_last_mile_time(canteen: str, destination: str, metric: str = "euclidean") -> float:
-    dist = calculate_distance(resolve_coord(canteen), resolve_coord(destination), metric=metric)
+def compute_last_mile_time(
+    canteen: str,
+    destination: str,
+    metric: str = "euclidean",
+    *,
+    campus_map: Any = None,
+) -> float:
+    canonical = CANTEEN_ALIASES.get(canteen, canteen)
+    if campus_map is not None:
+        try:
+            eta = campus_map.route_with_eta(canonical, destination)
+            return float(eta["travel_min"])
+        except Exception:
+            pass
+    dist = calculate_distance(resolve_coord(canonical), resolve_coord(destination), metric=metric)
     return estimate_travel_minutes(dist)
 
 
@@ -191,18 +218,30 @@ def compute_remaining_prep_minutes(order: dict[str, Any], now: float | None = No
     return round(remaining_sec / 60.0, 2)
 
 
-def compute_jit_status(order: dict[str, Any], riders: dict[str, RiderRuntime], now: float | None = None) -> dict[str, Any]:
+def compute_jit_status(
+    order: dict[str, Any],
+    riders: dict[str, RiderRuntime],
+    now: float | None = None,
+    *,
+    campus_map: Any = None,
+) -> dict[str, Any]:
     """Compute JIT Hold time: jitHoldTime = max(0, remainingPrepTime - minFirstMileETA)."""
     now_ts = time.time() if now is None else now
     remaining_prep_min = compute_remaining_prep_minutes(order, now_ts)
-    available_riders = [r for r in riders.values() if r.available and len(r.active_orders) < MAX_BATCH_CAPACITY]
-    if available_riders:
-        min_first_mile = min(compute_first_mile_time(r.coord, order["canteen"]) for r in available_riders)
-    else:
-        min_first_mile = min(compute_first_mile_time(r.coord, order["canteen"]) for r in riders.values())
+    available_riders = [
+        r for r in riders.values()
+        if r.available
+        and len(r.active_orders) < MAX_BATCH_CAPACITY
+        and (r.completed_deliveries_today + len(r.active_orders)) < MAX_RIDER_ORDERS_PER_DAY
+    ]
+    candidate_pool = available_riders or list(riders.values())
+    min_first_mile = min(
+        compute_first_mile_time(r.coord, order["canteen"], rider_lnglat=r.lnglat, campus_map=campus_map)
+        for r in candidate_pool
+    )
 
     jit_hold_min = round(max(0.0, remaining_prep_min - min_first_mile), 2)
-    last_mile_min = compute_last_mile_time(order["canteen"], order["destination"])
+    last_mile_min = compute_last_mile_time(order["canteen"], order["destination"], campus_map=campus_map)
     assignment_delay_min = float(order.get("assignment_delay_min", 0.25))
     est_delivery_min = compute_delivery_time_estimate(
         assignment_delay_min, min_first_mile, remaining_prep_min, last_mile_min
@@ -267,10 +306,17 @@ def compute_edge_cost(
     unit_orders: list[dict[str, Any]],
     weights: CostWeights = DEFAULT_WEIGHTS,
     now: float | None = None,
+    *,
+    campus_map: Any = None,
 ) -> dict[str, Any]:
     now_ts = time.time() if now is None else now
     primary = unit_orders[0]
-    first_mile = compute_first_mile_time(rider.coord, primary["canteen"])
+    first_mile = compute_first_mile_time(
+        rider.coord,
+        primary["canteen"],
+        rider_lnglat=rider.lnglat,
+        campus_map=campus_map,
+    )
     active_load = len(rider.active_orders)
     fatigue = rider.completed_deliveries_today
     wait_minutes = max(
@@ -308,8 +354,9 @@ def solve_min_cost_bipartite_matching(
     now: float | None = None,
     all_orders: dict[str, dict[str, Any]] | None = None,
     allow_batching: bool = True,
+    campus_map: Any = None,
 ) -> dict[str, Any]:
-    """Exact minimum-cost bipartite matching (branch-and-bound) for <= 5 campus riders."""
+    """Exact minimum-cost bipartite matching (branch-and-bound) favoring nearest eligible riders."""
     now_ts = time.time() if now is None else now
     if not dispatchable_orders:
         return {"assignments": [], "cost_matrix": [], "total_cost": 0.0, "unassigned_order_ids": []}
@@ -317,7 +364,9 @@ def solve_min_cost_bipartite_matching(
     units = group_compatible_batches(dispatchable_orders) if allow_batching else [[o] for o in dispatchable_orders]
     eligible_riders = [
         r for r in riders.values()
-        if r.available and len(r.active_orders) < MAX_BATCH_CAPACITY
+        if r.available
+        and len(r.active_orders) < MAX_BATCH_CAPACITY
+        and (r.completed_deliveries_today + len(r.active_orders)) < MAX_RIDER_ORDERS_PER_DAY
     ]
 
     # Build full cost matrix across all riders (marking ineligible riders cleanly for inspection).
@@ -327,15 +376,19 @@ def solve_min_cost_bipartite_matching(
     for unit_idx, unit in enumerate(units):
         row_candidates: list[tuple[int, float, dict[str, Any]]] = []
         for rider_idx, rider in enumerate(riders.values()):
-            edge = compute_edge_cost(rider, unit, weights=weights, now=now_ts)
-            can_take = rider.available and (len(rider.active_orders) + len(unit) <= MAX_BATCH_CAPACITY)
+            edge = compute_edge_cost(rider, unit, weights=weights, now=now_ts, campus_map=campus_map)
+            at_daily_cap = (rider.completed_deliveries_today + len(rider.active_orders) + len(unit)) > MAX_RIDER_ORDERS_PER_DAY
+            can_take = rider.available and (len(rider.active_orders) + len(unit) <= MAX_BATCH_CAPACITY) and not at_daily_cap
             if can_take and len(rider.active_orders) > 0 and all_orders is not None:
                 existing = all_orders.get(rider.active_orders[0])
                 if existing and not can_batch_orders(existing, unit[0]):
                     can_take = False
             edge["eligible"] = can_take
             edge["chosen"] = False
-            edge["reason"] = "Unavailable (dropped/busy)" if not can_take else "Candidate"
+            if at_daily_cap:
+                edge["reason"] = f"Daily limit reached ({rider.completed_deliveries_today}/{MAX_RIDER_ORDERS_PER_DAY})"
+            else:
+                edge["reason"] = "Unavailable (dropped/busy)" if not can_take else "Nearest eligible candidate"
             all_matrix_rows.append(edge)
             if can_take:
                 row_candidates.append((rider_idx, edge["total_cost"], edge))
@@ -385,7 +438,7 @@ def solve_min_cost_bipartite_matching(
     for unit_i, r_idx in best_pairs.items():
         rider = rider_list[r_idx]
         unit = units[unit_i]
-        edge = compute_edge_cost(rider, unit, weights=weights, now=now_ts)
+        edge = compute_edge_cost(rider, unit, weights=weights, now=now_ts, campus_map=campus_map)
         for row in all_matrix_rows:
             if row["rider_id"] == rider.id and row["order_ids"] == edge["order_ids"]:
                 row["chosen"] = True
@@ -417,7 +470,10 @@ def solve_min_cost_bipartite_matching(
 def compute_fleet_utilization(orders: dict[str, dict[str, Any]], riders: dict[str, RiderRuntime]) -> dict[str, Any]:
     active_statuses = {"PLACED", "AVAILABLE_PENDING_PAYMENT", "PREPARING", "PREPARING_AWAITING_RIDER", "RIDER_AT_CANTEEN", "FOOD_RECEIVED", "OUT_FOR_DELIVERY", "ARRIVED_AT_HOSTEL"}
     active_count = sum(1 for o in orders.values() if o.get("status") in active_statuses)
-    available_riders = sum(1 for r in riders.values() if r.available)
+    available_riders = sum(
+        1 for r in riders.values()
+        if r.available and (r.completed_deliveries_today + len(r.active_orders)) < MAX_RIDER_ORDERS_PER_DAY
+    )
     total_riders = max(1, len(riders))
     total_capacity = total_riders * MAX_BATCH_CAPACITY
     utilization_ratio = active_count / total_capacity
@@ -456,6 +512,22 @@ class DispatchTracker:
 
     def reset_for_tests(self) -> None:
         self.__init__()
+
+    def sync_from_simulator(self, gps_sim: Any) -> None:
+        if gps_sim is None:
+            return
+        sim_riders = getattr(gps_sim, "riders", None)
+        if not isinstance(sim_riders, dict):
+            return
+        for rid, sim_rider in sim_riders.items():
+            rider = self.riders.get(rid)
+            if not rider or not isinstance(sim_rider, dict):
+                continue
+            pos = sim_rider.get("position")
+            if isinstance(pos, (list, tuple)) and len(pos) >= 2:
+                lng, lat = float(pos[0]), float(pos[1])
+                rider.lnglat = (lng, lat)
+                rider.coord = _lnglat_to_xy(lng, lat)
 
     def emit_event(self, event_type: str, message: str, *, order_id: str | None = None, rider_id: str | None = None, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
         entry = {

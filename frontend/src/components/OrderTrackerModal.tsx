@@ -540,7 +540,17 @@ export default function OrderTrackerModal({ token, order, orders, campus, live, 
             </div>
           )}
 
-          {order.status !== 'CANCELLED' && <LazyCampus3DMap token={token} campus={campus} live={live} orders={orders} focusOrderId={order.id} />}
+          {order.status !== 'CANCELLED' && (
+            <LazyCampus3DMap
+              token={token}
+              campus={campus}
+              live={live}
+              orders={orders}
+              focusOrderId={order.id}
+              onlyRiderId={order.rider_id ?? null}
+              hideUnassignedRiders={true}
+            />
+          )}
         </div>
       </section>
       {sandboxSession && (

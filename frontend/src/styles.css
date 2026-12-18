@@ -46,5 +46,10 @@ button { cursor: pointer; }
 .campus-pin-dropoff { background: #02060c; }
 @keyframes scooty-pulse { 0% { transform: scale(.82); opacity: .85; } 75%, 100% { transform: scale(1.36); opacity: 0; } }
 @keyframes scooty-ride { 0% { transform: translateY(0px) rotate(-1.5deg); } 100% { transform: translateY(-2.5px) rotate(1.5deg); } }
+@keyframes scooty-wheel-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+.scooty-wheel-back { transform-box: fill-box; transform-origin: center; }
+.scooty-wheel-front { transform-box: fill-box; transform-origin: center; }
+.scooty-marker-moving .scooty-wheel-back,
+.scooty-marker-moving .scooty-wheel-front { animation: scooty-wheel-spin 0.42s linear infinite; }
 .maplibregl-ctrl-attrib { font-size: 9px !important; }
 @media (max-width: 640px) { .map-shell { min-height: 300px; height: 48vh; border-radius: 14px; } }

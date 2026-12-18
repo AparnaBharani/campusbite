@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { along, length, lineString } from '@turf/turf';
-import { api, listOrderMessages, listReviewsApi, sendOrderMessage, simulateRiderDrop } from '../api';
+import { api, getMyRiderStats, listOrderMessages, listReviewsApi, sendOrderMessage, simulateRiderDrop } from '../api';
 import { createCampusRouter } from '../campusRouting';
 import { notifyBrowser, playNotificationChime, requestNotificationPermission } from '../notifications';
-import type { CampusGeoJSON, LiveSnapshot, Order, OrderMessage, OrderReview, RiderLocationMessage, Session } from '../types';
+import type { CampusGeoJSON, LiveSnapshot, Order, OrderMessage, OrderReview, RiderLocationMessage, RiderStats, Session } from '../types';
+import CampusCalendarWidget from './CampusCalendarWidget';
 import LazyCampus3DMap from './LazyCampus3DMap';
 import { formatDurationSec, formatPrepClock } from './SwiggyBrand';
 import ToastStack, { type ToastItem } from './ToastStack';
@@ -21,6 +22,8 @@ export default function RiderDashboard({ session, orders, campus, live, liveErro
   const [messages, setMessages] = useState<OrderMessage[]>([]);
   const [chatText, setChatText] = useState('');
   const [reviews, setReviews] = useState<OrderReview[]>([]);
+  const [riderStats, setRiderStats] = useState<RiderStats | null>(null);
+  const [historyDateFilter, setHistoryDateFilter] = useState('');
   const seenAssignmentsRef = useRef<Set<string>>(new Set());
   const gpsWatchRef = useRef<number | null>(null); const simulationTimerRef = useRef<number | null>(null);
   const activeOrders = orders.filter((item) => item.rider_id === session.rider_id && active.has(item.status));
@@ -49,6 +52,20 @@ export default function RiderDashboard({ session, orders, campus, live, liveErro
       listReviewsApi(session.token, { rider_id: session.rider_id }).then(setReviews).catch(() => {});
     }
   }, [session.token, session.rider_id]);
+
+  const refreshStats = useCallback(async (dateOverride?: string) => {
+    if (!session.rider_id) return;
+    try {
+      const next = await getMyRiderStats(session.token, dateOverride || undefined);
+      setRiderStats(next);
+    } catch {
+      /* Keep current rider stats on transient failure. */
+    }
+  }, [session.token, session.rider_id]);
+
+  useEffect(() => {
+    void refreshStats(historyDateFilter);
+  }, [refreshStats, historyDateFilter, orders]);
 
   useEffect(() => {
     if (!order?.id) {
@@ -178,7 +195,11 @@ export default function RiderDashboard({ session, orders, campus, live, liveErro
   async function action(path: string, body?: object) {
     if (!order) return;
     setBusy(true); setError('');
-    try { await api(`/api/orders/${order.id}/${path}`, session.token, { method: 'POST', ...(body ? { body: JSON.stringify(body) } : {}) }); await onRefresh(); }
+    try {
+      await api(`/api/orders/${order.id}/${path}`, session.token, { method: 'POST', ...(body ? { body: JSON.stringify(body) } : {}) });
+      await onRefresh();
+      await refreshStats(historyDateFilter);
+    }
     catch (err) { setError(err instanceof Error ? err.message : 'Could not update the delivery'); }
     finally { setBusy(false); }
   }
@@ -231,7 +252,7 @@ export default function RiderDashboard({ session, orders, campus, live, liveErro
           <div className="text-3xl">🛵</div>
           <h2 className="mt-2 font-display text-lg font-extrabold text-swiggy-ink">No delivery request yet</h2>
           <p className="mt-1 text-xs text-swiggy-slate">When a student completes payment, the assignment request will appear here.</p>
-          <div className="mt-5 text-left"><LazyCampus3DMap token={session.token} campus={campus} live={live} orders={orders} /></div>
+          <div className="mt-5 text-left"><LazyCampus3DMap token={session.token} campus={campus} live={live} orders={orders} onlyRiderId={session.rider_id} /></div>
         </div>
       )}
 
@@ -253,13 +274,13 @@ export default function RiderDashboard({ session, orders, campus, live, liveErro
             </button>
             <p className="mt-3 text-center text-[10px] text-swiggy-slate">Your road-snapped pickup navigation starts immediately after acceptance.</p>
           </div>
-          <LazyCampus3DMap token={session.token} campus={campus} live={live} orders={orders} focusOrderId={order.id} />
+          <LazyCampus3DMap token={session.token} campus={campus} live={live} orders={orders} focusOrderId={order.id} onlyRiderId={session.rider_id} />
         </div>
       )}
 
       {order && order.rider_accepted && (
         <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_390px]">
-          <LazyCampus3DMap token={session.token} campus={campus} live={live} orders={orders} focusOrderId={order.id} />
+          <LazyCampus3DMap token={session.token} campus={campus} live={live} orders={orders} focusOrderId={order.id} onlyRiderId={session.rider_id} />
           <aside>
             <section className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-card">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -374,6 +395,148 @@ export default function RiderDashboard({ session, orders, campus, live, liveErro
       {orders.some((item) => item.rider_id === session.rider_id && item.status === 'DELIVERED') && !order && (
         <div className="mt-4 rounded-xl bg-emerald-50 p-4 text-sm font-extrabold text-swiggy-green">
           🎉 Delivery complete. You’re available for the next request.
+        </div>
+      )}
+
+      {/* Persistent Rider End-of-Day Counter, Weekly/Monthly Milestone Badges & Delivery Log */}
+      {riderStats && (
+        <div className="mt-6 space-y-6">
+          <section className="rounded-3xl border border-slate-200 bg-white p-5 shadow-card">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div className="text-[11px] font-extrabold uppercase tracking-[.16em] text-swiggy-orange">
+                  End-of-Day Count &amp; Milestone Badges
+                </div>
+                <h2 className="font-display text-lg font-extrabold text-swiggy-ink">
+                  Daily Quota: {riderStats.today_count} / {riderStats.daily_cap} orders delivered today
+                </h2>
+              </div>
+              <span className={`rounded-full px-3.5 py-1.5 text-xs font-extrabold ${
+                riderStats.remaining_today === 0 ? 'bg-red-100 text-red-700' : 'bg-emerald-50 text-emerald-700'
+              }`}>
+                {riderStats.remaining_today === 0
+                  ? 'Daily 15-order limit reached'
+                  : `${riderStats.remaining_today} deliveries remaining today`}
+              </span>
+            </div>
+
+            <div className="mt-3 h-2.5 w-full overflow-hidden rounded-full bg-slate-100">
+              <div
+                className={`h-full transition-all ${riderStats.remaining_today === 0 ? 'bg-red-500' : 'bg-swiggy-green'}`}
+                style={{ width: `${Math.min(100, Math.round((riderStats.today_count / riderStats.daily_cap) * 100))}%` }}
+              />
+            </div>
+
+            <div className="mt-4 grid gap-4 md:grid-cols-2">
+              {riderStats.badges.map((badge) => {
+                const pct = Math.min(100, Math.round((badge.current / badge.target) * 100));
+                return (
+                  <div
+                    key={badge.id}
+                    className={`rounded-2xl border p-4 ${
+                      badge.unlocked
+                        ? 'border-amber-300 bg-gradient-to-br from-amber-50 to-orange-50'
+                        : 'border-slate-200 bg-slate-50/70'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="text-sm font-extrabold text-swiggy-ink">
+                        {badge.unlocked ? '🏅' : '🎯'} {badge.title}
+                      </div>
+                      <span className={`rounded-full px-2.5 py-0.5 text-[10px] font-extrabold ${
+                        badge.unlocked ? 'bg-amber-500 text-white' : 'bg-slate-200 text-slate-700'
+                      }`}>
+                        {badge.current} / {badge.target}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-xs font-semibold text-swiggy-slate">{badge.motivation}</p>
+                    <div className="mt-2.5 h-2 w-full overflow-hidden rounded-full bg-white">
+                      <div
+                        className={`h-full transition-all ${badge.unlocked ? 'bg-amber-500' : 'bg-swiggy-orange'}`}
+                        style={{ width: `${pct}%` }}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+
+          <section className="rounded-3xl border border-slate-200 bg-white p-5 shadow-card">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div className="text-[11px] font-extrabold uppercase tracking-[.16em] text-swiggy-orange">
+                  Database-Backed Rider Ledger ({riderStats.lifetime_count} lifetime)
+                </div>
+                <h2 className="font-display text-lg font-extrabold text-swiggy-ink">
+                  Completed Deliveries Log
+                </h2>
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  type="date"
+                  aria-label="Filter delivery history by date"
+                  value={historyDateFilter}
+                  onChange={(e) => setHistoryDateFilter(e.target.value)}
+                  className="rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-bold text-swiggy-ink outline-none focus:border-swiggy-orange"
+                />
+                {historyDateFilter && (
+                  <button
+                    type="button"
+                    onClick={() => setHistoryDateFilter('')}
+                    className="rounded-xl bg-slate-100 px-2.5 py-1.5 text-xs font-bold text-swiggy-charcoal"
+                  >
+                    All Dates
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {riderStats.history.filter((h) => !historyDateFilter || h.delivered_date === historyDateFilter).length === 0 ? (
+              <p className="py-6 text-center text-xs font-semibold text-swiggy-slate">
+                No completed deliveries recorded for this filter yet. Every completed OTP handover saves permanently to PostgreSQL.
+              </p>
+            ) : (
+              <div className="mt-4 overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-slate-200 text-[10px] uppercase tracking-wider text-swiggy-slate">
+                    <tr>
+                      <th className="py-2 pr-3">Order</th>
+                      <th className="py-2 pr-3">Pickup → Delivered To</th>
+                      <th className="py-2 pr-3">Items</th>
+                      <th className="py-2 pr-3">Total (Tip)</th>
+                      <th className="py-2">Delivered At</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {riderStats.history
+                      .filter((h) => !historyDateFilter || h.delivered_date === historyDateFilter)
+                      .map((item) => (
+                        <tr key={item.order_id}>
+                          <td className="py-2.5 pr-3 font-mono font-bold text-swiggy-ink">#{item.order_id}</td>
+                          <td className="py-2.5 pr-3 font-semibold text-swiggy-ink">
+                            {item.canteen} → <span className="text-swiggy-green">{item.destination}</span>
+                          </td>
+                          <td className="py-2.5 pr-3 text-swiggy-slate">{item.items_summary}</td>
+                          <td className="py-2.5 pr-3 font-bold">
+                            ₹{item.grand_total}{item.rider_tip > 0 ? ` (+₹${item.rider_tip})` : ''}
+                          </td>
+                          <td className="py-2.5 text-swiggy-slate">
+                            {new Date(item.delivered_at).toLocaleString('en-IN', { dateStyle: 'short', timeStyle: 'short' })}
+                          </td>
+                        </tr>
+                      ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+
+          <CampusCalendarWidget
+            token={session.token}
+            title="Rider Order & Delivery Calendar"
+            ordersSignal={orders.length}
+          />
         </div>
       )}
       <ToastStack items={toasts} onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))} />
