@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { length, lineString, nearestPointOnLine, point } from '@turf/turf';
 import { createCampusRouter } from './campusRouting';
 import type {
-  AdminStats, BillPreview, CallAction, CallSignal, CampusGeoJSON, CampusLocations, CampusMapData, CostMatrixRow,
+  AdminStats, BillPreview, CalendarResponse, CallAction, CallSignal, CampusGeoJSON, CampusLocations, CampusMapData, CostMatrixRow,
   Coupon, DispatchState, FleetUtilization, LiveSnapshot, MenuItem, NextOrderPrediction, OffersResponse, Order, OrderMessage,
   OrderReview, PaymentConfigInfo, PaymentOrderSession, ProfileSummary, RecommendationsResponse,
   RiderLocationMessage, RiderStats, RouteEtaResponse, SavedAddress, SearchResponse, Session, SmtpStatus,
