@@ -527,6 +527,27 @@ def db_record_demand(items: list[dict[str, Any]]) -> None:
         conn.commit()
 
 
+def db_fetch_order_sequences(student: str | None = None, *, limit: int = 3000) -> list[dict[str, Any]]:
+    """Delivered baskets, oldest first: one student's recent history, or the campus-wide training window."""
+    where, params = ("AND o.student = %s", (student, 50)) if student else ("", (limit,))
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT recent.student, recent.created_at, array_agg(DISTINCT oi.item_id) AS item_ids
+            FROM (
+                SELECT o.id, o.student, o.created_at FROM orders o
+                WHERE o.status = 'DELIVERED' AND o.created_at >= now() - interval '180 days' {where}
+                ORDER BY o.created_at DESC LIMIT %s
+            ) recent
+            JOIN order_items oi ON oi.order_id = recent.id
+            GROUP BY recent.id, recent.student, recent.created_at
+            ORDER BY recent.created_at
+            """,
+            params,
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
 def db_fetch_demand_history(student_credential: str) -> tuple[list[dict[str, Any]], set[int]]:
     if not is_db_enabled():
         return [], set()

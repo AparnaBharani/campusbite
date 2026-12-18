@@ -33,7 +33,7 @@ Campus Connect models a hyperlocal food ordering and delivery network inside Amr
 | File | Responsibility |
 | :--- | :--- |
 | `main.py` | FastAPI lifespan, WebSocket `/ws/live` broadcaster, demo auto-progression loop, and all REST endpoints |
-| `auth.py` | Scrypt password hashing (`scrypt$salt$digest`), HMAC-SHA256 HTTP-only session cookies, SMTP email OTP login/registration, role enforcement, dynamic student scaling (`1,200`–`9,000+` users) |
+| `auth.py` | Scrypt password hashing (`scrypt$salt$digest`), HMAC-SHA256 HTTP-only session cookies, required student passwords, emailed codes for sign-up / sign-in / forgot password (campus domains only), role enforcement, dynamic student scaling (`1,200`–`9,000+` users) |
 | `db.py` | `psycopg_pool.ConnectionPool` management, advisory-locked SQL migrations (`001`–`008`), default menu (`24` Veg + Non-Veg items `id 3..24`), core demo accounts & 5 riders |
 | `store.py` | Relational CRUD & in-memory parity fallbacks (`_serialize_order_row`, orders, menu, profiles, Campus Wallet ledger, saved addresses, coupons, order reviews, masked chat messages, support tickets) |
 | `parity.py` | Swiggy-parity billing (`calculate_order_bill`: item subtotal + ₹5 packaging + ₹25/Campus One free delivery + 5% GST − coupon discount + rider tip − wallet), portion/add-on price normalization, `MAX_CONCURRENT_ACTIVE_ORDERS = 3`, coupon rules |
@@ -44,6 +44,7 @@ Campus Connect models a hyperlocal food ordering and delivery network inside Amr
 | `gps_simulator.py` | Multi-rider road-following state machine (`1.5x` simulation speed, multi-order batch queue, heading interpolation, live browser GPS override support) |
 | `search_engine.py` | Hybrid semantic character/token hashing + BM25 + exact-name + mealtime-intent ranker (`search_menu_items`) |
 | `recommendations.py` | 28-day IST weekday-hour demand forecaster (`predict_demand`) + delivery & review personalization (`personalize_recommendations`) |
+| `next_order.py` | Next-order prediction: conditional-logit (softmax) model over the menu, trained on every student's past order sequences |
 | `redis_cache.py` | Async Redis client (`redis.asyncio`) with in-memory TTL/rate-limit fallback when Redis is unset |
 
 ### SQL Schema Migrations (`backend/migrations/`)
@@ -57,9 +58,9 @@ Campus Connect models a hyperlocal food ordering and delivery network inside Amr
 8. `008_preorder_and_feast50.sql` — Adds `subtotal`, `is_preorder`, `preorder_slot` to `orders`, and seeds `FEAST50` (`FLAT ₹50 OFF`, `min_order = 201`) into `coupons`.
 
 ### Frontend Modules (`frontend/src/components/`)
-- **`LoginGate.tsx`**: Student/Staff credential sign-in, student email OTP flow, registration, and sandbox quick-fill demo accounts.
+- **`LoginGate.tsx`**: Student/Staff password sign-in, email OTP flow, email-verified registration, forgot password, and sandbox quick-fill demo accounts.
 - **`StudentDashboard.tsx`**: Full Swiggy storefront — hero semantic search bar, personalized **"Recommended for you"** / **"Picked for this hour"** strip, inline **"Rate Your Recent Delivery"** quick-review widget, **"What's on your mind?"** category carousel, **"Offers for you"** coupon cards, canteen cards with ETA & ratings, Veg & Non-Veg dual slidebars (`role="switch"`), complete filter bar + **`SwiggyFiltersModal.tsx`**, expandable menu accordion with **`DishCustomizeModal.tsx`**, floating Menu jump popover, concurrent Active Orders switcher (`1..3`), desktop/mobile **`CartDrawer.tsx`** (`CartPanel` with `> ₹200` Preorder Schedule widget, coupons, tips, Wallet & payment channel selector), and Past Orders with **Invoice** (`InvoiceModal.tsx`), **Reorder**, and **★ Rate Delivery**.
-- **`OrderTrackerModal.tsx`**: 9-step order progress pipeline, live OTP display, Razorpay/Direct UPI/Sandbox checkout trigger, switch-to-COD button, masked Student-Rider live chat, post-delivery rating & review submission (food stars, rider stars, experience tags, comment), invoice/support/reorder actions, and live **`Campus3DMap.tsx`** (`LazyCampus3DMap.tsx`).
+- **`OrderTrackerModal.tsx`**: 9-step order progress pipeline, live OTP display, Razorpay/Direct UPI/Sandbox checkout trigger, switch-to-COD button, Student-Rider live chat and in-app voice call, post-delivery rating & review submission (food stars, rider stars, experience tags, comment), invoice/support/reorder actions, and live **`Campus3DMap.tsx`** (`LazyCampus3DMap.tsx`).
 - **`CanteenDashboard.tsx`**: Partner portal scoped strictly to the signed-in canteen (`MC`, `IT`, or `MBA`) — KPI revenue cards, live order kitchen queue, UTR verification modal/buttons, `Preorder` & `JIT Hold` badges, Mark Ready & Handover buttons, and a complete editable menu manager (create, edit price/category/veg/prep/description, toggle stock, bulk toggle, delete).
 - **`RiderDashboard.tsx`**: Campus rider console showing assigned/batched orders (`BATCHED (2 orders)` pills), Accept Pickup, Arrived at Hostel, 4-digit OTP delivery verification, masked student chat, browser GPS toggle, and **Simulate Rider Drop / Breakdown**.
 - **`AdminDashboard.tsx`**: Fleet Utilization gauge + Peak Surge toggle/simulator, Bipartite Matching controls (**Auto-Assign Optimal Riders** + Manual Override), **Dispatch Cost Matrix & Decision Inspector**, collapsible **Live Dispatch Event Log**, Campus `3D Map`, Dynamic User Scaling (`1,200`–`9,000+`), Support Ticket resolution + auto wallet refund, and Revenue analytics.
@@ -114,6 +115,18 @@ Powering the main-page **"Recommended for you"** / **"Picked for this hour"** st
 
 ---
 
+### C2. Next-Order Prediction (`backend/next_order.py`, `GET /api/predictions/next-order`)
+Powers **"Your likely next order"**, which appears once a student has `2` delivered orders.
+- **Model:** softmax over the menu on eight features per dish: the student's repeat rate, last order, own "after X comes Y" habit, time-of-day habit, category and canteen taste, plus campus-wide popularity at this hour and campus-wide order sequences.
+- **Training:** one shared weight vector is fitted on all delivered orders of the last 180 days (newest 3,000), walking them in time order so no example sees the future. A Gaussian prior supplies sensible weights while data is scarce. Retrained at most every 10 minutes.
+- **Why not an LSTM:** two or three orders per student are far too few to train one. This model is personal from the second order and needs only NumPy.
+- **Output:** up to three dishes currently on sale with a probability and reason; dishes the student rated `<= 2.5` are suppressed. The result is blended with campus demand by `n / (n + 2)`, so confidence grows with the student's order count `n`.
+
+### C3. In-App Voice Calls (`VoiceCall.tsx`, `relay_call_signal`)
+Audio flows browser to browser over WebRTC. `/ws/live` only relays call set-up messages, and only between the student and the assigned rider of an active order. Live sockets are held in process memory, so both people must be connected to the same backend instance.
+
+---
+
 ### D. Veg / Non-Veg Slidebars & Full Swiggy Filters (`StudentDashboard.tsx`, `SwiggyFiltersModal.tsx`, `GET /api/menu`)
 - **Dual Diet Slidebars (`role="switch"`):** Independent toggle switches for **Veg** (emerald `#1ba672` switch + green dot badge) and **Non-Veg** (crimson `#e43b4f` switch + red triangle badge), mutually resetting when switched or returning to `all` when toggled off. Applied consistently across canteen dishes, cross-canteen semantic search results, and personalized recommendations.
 - **Complete Swiggy Filter Suite:**
@@ -158,6 +171,8 @@ All core algorithms and workflows are covered by automated Python unit tests in 
 | `test_swiggy_parity.py` | Variants/add-ons pricing, coupon previews, Campus One, Wallet top-ups & cancellation auto-refunds, COD lifecycle, masked chat, reviews, support tickets |
 | `test_offers_and_preorder.py` | Offers catalog, `FEAST50` (`> ₹200`) validation, strict `subtotal <= 200` preorder rejection (`422`), `Preorder Hold` dispatch |
 | `test_reviews_and_recommendations.py` | Post-delivery star reviews updating `order["review"]` and personalized **Recommended for you** rankings (`★5` boost vs `★1` suppression) |
+| `test_student_auth.py` | Required student passwords, campus-only sign-up (M.Tech and research scholars), forgot password, code limits, email headers |
+| `test_calls_and_next_order.py` | Call signalling permissions and offline handling, next-order prediction quality and endpoint |
 | `test_unified_features.py` | Hybrid BM25 + semantic intent search, 28-day IST demand weighting, session logout revocation, rate limiting |
 
 Run the entire backend test suite and frontend production type-check + build:

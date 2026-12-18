@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { getOtpStatus, login, registerStudent, requestEmailOtp, verifyEmailOtpLogin } from '../api';
+import { getOtpStatus, login, registerStudent, requestEmailOtp, resetPassword, verifyEmailOtpLogin } from '../api';
 import type { Role, Session, SmtpStatus } from '../types';
 import { SwiggyPinLogo } from './SwiggyBrand';
 
@@ -52,7 +52,7 @@ const PORTALS: { key: PortalKey; role: Role; label: string; path: string; headli
 
 const QUICK_ACCOUNTS: Record<PortalKey, { label: string; credential: string; note: string }[]> = {
   student: [
-    { label: 'Student (AIE24220)', credential: 'CB.SC.U4AIE24220', note: 'cb.sc.u4aie24220@cb.students.amrita.edu' },
+    { label: 'Student (AIE24220)', credential: 'CB.SC.U4AIE24220', note: 'Fills the roll number; password still required' },
   ],
   canteen: [
     { label: 'Main Canteen (MC)', credential: 'MC', note: 'Main Canteen counter & menu' },
@@ -71,12 +71,16 @@ const QUICK_ACCOUNTS: Record<PortalKey, { label: string; credential: string; not
   ],
 };
 
+type Mode = 'signin' | 'otp' | 'register' | 'forgot';
+const CODE_PURPOSE = { otp: 'login', register: 'signup', forgot: 'reset' } as const;
+const MIN_PASSWORD = 8;
+
 export default function LoginGate({ portal, onSelectPortal, onLogin }: Props) {
   const activePortal = PORTALS.find((p) => p.key === portal) ?? PORTALS[0];
-  const [mode, setMode] = useState<'signin' | 'otp' | 'register'>('signin');
+  const [mode, setMode] = useState<Mode>('signin');
   const [credential, setCredential] = useState('');
   const [name, setName] = useState('');
-  const [email, setEmail] = useState('cb.sc.u4aie24220@cb.students.amrita.edu');
+  const [email, setEmail] = useState('');
   const [otpCode, setOtpCode] = useState('');
   const [otpRequested, setOtpRequested] = useState(false);
   const [otpNotice, setOtpNotice] = useState('');
@@ -85,37 +89,37 @@ export default function LoginGate({ portal, onSelectPortal, onLogin }: Props) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
-  useEffect(() => {
+  function switchMode(next: Mode) {
+    setMode(next);
     setError('');
     setOtpNotice('');
     setOtpRequested(false);
     setOtpCode('');
-    if (portal !== 'student' && mode === 'register') setMode('signin');
+    setPassword('');
+  }
+
+  useEffect(() => {
+    switchMode(portal !== 'student' && mode === 'register' ? 'signin' : mode);
   }, [portal]);
 
   useEffect(() => {
     getOtpStatus().then(setSmtpStatus).catch(() => {});
   }, []);
 
-  async function submit(event: FormEvent) {
-    event.preventDefault();
+  async function sendCode() {
+    if (mode === 'signin') return;
+    const res = await requestEmailOtp(email, CODE_PURPOSE[mode]);
+    setOtpRequested(true);
+    setOtpCode('');
+    setOtpNotice(res.message);
+  }
+
+  async function run(action: () => Promise<void>) {
     setBusy(true);
     setError('');
     setOtpNotice('');
     try {
-      if (mode === 'register') {
-        onLogin(await registerStudent({ credential, name, email, password }));
-      } else if (mode === 'otp') {
-        if (!otpRequested) {
-          const res = await requestEmailOtp(email);
-          setOtpRequested(true);
-          setOtpNotice(res.message);
-        } else {
-          onLogin(await verifyEmailOtpLogin(email, otpCode));
-        }
-      } else {
-        onLogin(await login(credential, password || undefined));
-      }
+      await action();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to sign in');
     } finally {
@@ -123,6 +127,20 @@ export default function LoginGate({ portal, onSelectPortal, onLogin }: Props) {
     }
   }
 
+  function submit(event: FormEvent) {
+    event.preventDefault();
+    void run(async () => {
+      if (mode === 'signin') onLogin(await login(credential, password || undefined));
+      else if (!otpRequested) await sendCode();
+      else if (mode === 'register') onLogin(await registerStudent({ name, email, password, code: otpCode }));
+      else if (mode === 'forgot') onLogin(await resetPassword({ email, password, code: otpCode }));
+      else onLogin(await verifyEmailOtpLogin(email, otpCode));
+    });
+  }
+
+  const passwordRequired = portal === 'student' || Boolean(smtpStatus?.enforce_staff_passwords);
+  const choosesPassword = mode === 'register' || (mode === 'forgot' && otpRequested);
+  const studentDomains = (smtpStatus?.allowed_student_domains ?? ['cb.students.amrita.edu']).map((d) => `@${d}`).join(' or ');
   const portalAccounts = QUICK_ACCOUNTS[portal] ?? QUICK_ACCOUNTS.student;
 
   return (
@@ -189,7 +207,7 @@ export default function LoginGate({ portal, onSelectPortal, onLogin }: Props) {
           <div className="border-b border-slate-100 px-7 py-5">
             <div className="flex items-center justify-between">
               <div>
-                <h2 className="font-display text-xl font-extrabold text-swiggy-ink">{activePortal.label} Sign In</h2>
+                <h2 className="font-display text-xl font-extrabold text-swiggy-ink">{mode === 'forgot' ? 'Reset Password' : mode === 'register' ? 'Create Student Account' : `${activePortal.label} Sign In`}</h2>
                 <p className="mt-0.5 text-xs text-swiggy-slate">Direct URL: <code>{activePortal.path}</code></p>
               </div>
               <span className="rounded-full bg-orange-50 px-3 py-1 text-[10px] font-extrabold uppercase tracking-wider text-swiggy-orange">
@@ -200,14 +218,14 @@ export default function LoginGate({ portal, onSelectPortal, onLogin }: Props) {
             <div className={`mt-4 grid gap-1 rounded-xl bg-swiggy-surface p-1 text-xs font-extrabold ${portal === 'student' ? 'grid-cols-3' : 'grid-cols-2'}`}>
               <button
                 type="button"
-                onClick={() => { setMode('signin'); setError(''); setOtpNotice(''); }}
+                onClick={() => switchMode('signin')}
                 className={`rounded-lg py-2 transition ${mode === 'signin' ? 'bg-white text-swiggy-ink shadow-sm' : 'text-swiggy-slate hover:text-swiggy-ink'}`}
               >
-                Credential
+                Password
               </button>
               <button
                 type="button"
-                onClick={() => { setMode('otp'); setError(''); setOtpNotice(''); }}
+                onClick={() => switchMode('otp')}
                 className={`rounded-lg py-2 transition ${mode === 'otp' ? 'bg-white text-swiggy-ink shadow-sm' : 'text-swiggy-slate hover:text-swiggy-ink'}`}
               >
                 Email OTP
@@ -215,7 +233,7 @@ export default function LoginGate({ portal, onSelectPortal, onLogin }: Props) {
               {portal === 'student' && (
                 <button
                   type="button"
-                  onClick={() => { setMode('register'); setError(''); setOtpNotice(''); }}
+                  onClick={() => switchMode('register')}
                   className={`rounded-lg py-2 transition ${mode === 'register' ? 'bg-white text-swiggy-ink shadow-sm' : 'text-swiggy-slate hover:text-swiggy-ink'}`}
                 >
                   Sign Up
@@ -225,131 +243,119 @@ export default function LoginGate({ portal, onSelectPortal, onLogin }: Props) {
           </div>
 
           <form onSubmit={submit} className="space-y-3.5 px-7 py-5">
-            {mode === 'otp' ? (
+            {mode === 'signin' ? (
+              <label className="block text-xs font-bold text-swiggy-charcoal">
+                {portal === 'student' ? 'Roll Number or Campus Email' : `${activePortal.label} Credential or Email`}
+                <input
+                  value={credential}
+                  onChange={(event) => setCredential(event.target.value)}
+                  autoComplete="username"
+                  required
+                  placeholder={portal === 'student' ? 'e.g. CB.EN.P2AID24007' : `Enter ${activePortal.label.toLowerCase()} credential`}
+                  className="mt-1.5 w-full rounded-xl border border-slate-200 px-4 py-2.5 text-sm outline-none transition focus:border-swiggy-orange focus:ring-4 focus:ring-orange-100"
+                />
+              </label>
+            ) : (
               <>
-                <div className={`rounded-xl border px-3 py-2 text-[11px] font-semibold ${
-                  smtpStatus?.configured
-                    ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
-                    : 'border-amber-200 bg-amber-50 text-amber-950'
-                }`}>
-                  {smtpStatus?.configured
-                    ? `Real SMTP email delivery ready via ${smtpStatus.host}:${smtpStatus.port}`
-                    : 'Real SMTP required: configure SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD & SMTP_FROM in backend/.env to deliver OTP to your real inbox.'}
-                </div>
-
-                <label className="block text-xs font-bold text-swiggy-charcoal">
-                  College / Staff Email
-                  <input
-                    type="email"
-                    value={email}
-                    onChange={(event) => { setEmail(event.target.value); setOtpRequested(false); setOtpCode(''); }}
-                    required
-                    placeholder="cb.sc.u4aie24220@cb.students.amrita.edu"
-                    className="mt-1.5 w-full rounded-xl border border-slate-200 px-4 py-3 text-sm outline-none transition focus:border-swiggy-orange focus:ring-4 focus:ring-orange-100"
-                  />
-                </label>
-
-                {otpRequested && (
+                {smtpStatus && !smtpStatus.configured && (
+                  <div className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] font-semibold text-amber-950">
+                    Email delivery is not set up on this server yet, so codes cannot be sent. Add SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD and SMTP_FROM to backend/.env.
+                  </div>
+                )}
+                {mode === 'forgot' && (
+                  <p className="text-xs font-semibold text-swiggy-slate">We&apos;ll email a reset code to your Outlook inbox.</p>
+                )}
+                {mode === 'register' && (
                   <label className="block text-xs font-bold text-swiggy-charcoal">
-                    6-Digit Email OTP
+                    Full Name
                     <input
-                      value={otpCode}
-                      onChange={(event) => setOtpCode(event.target.value.replace(/\D/g, '').slice(0, 6))}
-                      inputMode="numeric"
-                      pattern="[0-9]{6}"
-                      maxLength={6}
+                      value={name}
+                      onChange={(event) => setName(event.target.value)}
+                      autoComplete="name"
                       required
-                      placeholder="Enter 6-digit OTP from your email"
-                      className="mt-1.5 w-full rounded-xl border border-slate-200 px-4 py-3 font-mono text-lg tracking-[.28em] outline-none transition focus:border-swiggy-orange focus:ring-4 focus:ring-orange-100"
+                      minLength={2}
+                      maxLength={80}
+                      placeholder="Your name"
+                      className="mt-1.5 w-full rounded-xl border border-slate-200 px-4 py-2.5 text-sm outline-none transition focus:border-swiggy-orange focus:ring-4 focus:ring-orange-100"
                     />
                   </label>
                 )}
-
-                {otpNotice && (
-                  <div role="status" className="rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-900">
-                    {otpNotice}
-                  </div>
-                )}
-              </>
-            ) : (
-              <>
                 <label className="block text-xs font-bold text-swiggy-charcoal">
-                  {mode === 'register' ? 'Roll Number / Student ID' : `${activePortal.label} Credential, Roll No., or Email`}
+                  {portal === 'student' ? 'Campus Email' : 'Staff Email'}
                   <input
-                    value={credential}
-                    onChange={(event) => setCredential(event.target.value)}
-                    autoComplete="username"
+                    type="email"
+                    value={email}
+                    onChange={(event) => { setEmail(event.target.value); setOtpRequested(false); setOtpCode(''); setOtpNotice(''); }}
+                    autoComplete="email"
                     required
-                    placeholder={mode === 'register' ? 'e.g. CB.SC.U4CSE25101' : `Enter ${activePortal.label.toLowerCase()} credential`}
-                    className="mt-1.5 w-full rounded-xl border border-slate-200 px-4 py-3 text-sm outline-none transition focus:border-swiggy-orange focus:ring-4 focus:ring-orange-100"
-                  />
-                </label>
-
-                {mode === 'register' && (
-                  <>
-                    <label className="block text-xs font-bold text-swiggy-charcoal">
-                      Full Name
-                      <input
-                        value={name}
-                        onChange={(event) => setName(event.target.value)}
-                        required
-                        minLength={2}
-                        placeholder="Your name"
-                        className="mt-1.5 w-full rounded-xl border border-slate-200 px-4 py-2.5 text-sm outline-none transition focus:border-swiggy-orange focus:ring-4 focus:ring-orange-100"
-                      />
-                    </label>
-                    <label className="block text-xs font-bold text-swiggy-charcoal">
-                      Campus Email
-                      <input
-                        type="email"
-                        value={email}
-                        onChange={(event) => setEmail(event.target.value)}
-                        required
-                        placeholder="cb.sc.u4aie24220@cb.students.amrita.edu"
-                        className="mt-1.5 w-full rounded-xl border border-slate-200 px-4 py-2.5 text-sm outline-none transition focus:border-swiggy-orange focus:ring-4 focus:ring-orange-100"
-                      />
-                    </label>
-                  </>
-                )}
-
-                <label className="block text-xs font-bold text-swiggy-charcoal">
-                  {mode === 'register'
-                    ? 'Password (min 6 characters)'
-                    : smtpStatus?.enforce_staff_passwords && portal !== 'student'
-                      ? 'Password (required for staff portals)'
-                      : 'Password (optional for seeded test accounts)'}
-                  <input
-                    type="password"
-                    value={password}
-                    onChange={(event) => setPassword(event.target.value)}
-                    required={mode === 'register' || Boolean(smtpStatus?.enforce_staff_passwords && portal !== 'student')}
-                    minLength={mode === 'register' ? 6 : undefined}
-                    autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
-                    placeholder={
-                      mode === 'register'
-                        ? 'Choose a password'
-                        : smtpStatus?.enforce_staff_passwords && portal !== 'student'
-                          ? 'Enter staff password'
-                          : 'Leave blank for seeded accounts'
-                    }
+                    placeholder={portal === 'student' ? `rollnumber${studentDomains.split(' or ')[0]}` : 'name@amrita.edu'}
                     className="mt-1.5 w-full rounded-xl border border-slate-200 px-4 py-2.5 text-sm outline-none transition focus:border-swiggy-orange focus:ring-4 focus:ring-orange-100"
                   />
+                  {mode === 'register' && (
+                    <span className="mt-1 block text-[11px] font-medium text-swiggy-slate">
+                      B.Tech, M.Tech and research scholars: use your {studentDomains} mail. Your roll number is read from it.
+                    </span>
+                  )}
                 </label>
               </>
+            )}
+
+            {(mode === 'signin' || choosesPassword) && (
+              <label className="block text-xs font-bold text-swiggy-charcoal">
+                {mode === 'forgot' ? `New password (min ${MIN_PASSWORD} characters)` : mode === 'register' ? `Password (min ${MIN_PASSWORD} characters)` : passwordRequired ? 'Password' : 'Password (if one is set)'}
+                <input
+                  type="password"
+                  value={password}
+                  onChange={(event) => setPassword(event.target.value)}
+                  required={choosesPassword || passwordRequired}
+                  minLength={choosesPassword ? MIN_PASSWORD : undefined}
+                  maxLength={128}
+                  autoComplete={choosesPassword ? 'new-password' : 'current-password'}
+                  placeholder={choosesPassword ? 'Choose a password' : 'Enter your password'}
+                  className="mt-1.5 w-full rounded-xl border border-slate-200 px-4 py-2.5 text-sm outline-none transition focus:border-swiggy-orange focus:ring-4 focus:ring-orange-100"
+                />
+              </label>
+            )}
+
+            {mode !== 'signin' && otpRequested && (
+              <label className="block text-xs font-bold text-swiggy-charcoal">
+                6-Digit Email Code
+                <input
+                  value={otpCode}
+                  onChange={(event) => setOtpCode(event.target.value.replace(/\D/g, '').slice(0, 6))}
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  pattern="[0-9]{6}"
+                  maxLength={6}
+                  required
+                  placeholder="000000"
+                  className="mt-1.5 w-full rounded-xl border border-slate-200 px-4 py-3 font-mono text-lg tracking-[.28em] outline-none transition focus:border-swiggy-orange focus:ring-4 focus:ring-orange-100"
+                />
+              </label>
+            )}
+            {otpNotice && (
+              <div role="status" className="rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-900">{otpNotice}</div>
             )}
 
             {error && <div role="alert" className="rounded-xl bg-red-50 px-3 py-2 text-xs font-semibold text-red-700">{error}</div>}
             <button disabled={busy} className="w-full rounded-xl bg-swiggy-orange py-3.5 text-sm font-extrabold uppercase tracking-wide text-white shadow-sm transition hover:bg-[#e64800] disabled:opacity-60">
               {busy
                 ? 'Please wait…'
-                : mode === 'register'
-                  ? 'Create Account & Continue'
-                  : mode === 'otp'
-                    ? otpRequested
-                      ? 'Verify OTP & Sign In'
-                      : 'Send 6-Digit Email OTP'
-                    : `Continue to ${activePortal.label}`}
+                : mode === 'signin'
+                  ? `Continue to ${activePortal.label}`
+                  : !otpRequested
+                    ? 'Email Me a Code'
+                    : mode === 'register'
+                      ? 'Create Account & Continue'
+                      : mode === 'forgot'
+                        ? 'Reset Password & Sign In'
+                        : 'Verify Code & Sign In'}
             </button>
+            <div className="flex items-center justify-between text-xs font-bold text-swiggy-orange">
+              {mode === 'signin' && <button type="button" onClick={() => switchMode('forgot')} className="hover:underline">Forgot password?</button>}
+              {mode === 'forgot' && <button type="button" onClick={() => switchMode('signin')} className="hover:underline">Back to sign in</button>}
+              {mode !== 'signin' && otpRequested && <button type="button" disabled={busy} onClick={() => void run(sendCode)} className="ml-auto hover:underline disabled:opacity-50">Resend code</button>}
+            </div>
           </form>
 
           <div className="border-t border-slate-100 bg-slate-50/70 px-7 py-5">
@@ -361,7 +367,7 @@ export default function LoginGate({ portal, onSelectPortal, onLogin }: Props) {
                 <button
                   key={account.credential}
                   type="button"
-                  onClick={() => { setMode('signin'); setCredential(account.credential); setPassword(''); setError(''); }}
+                  onClick={() => { switchMode('signin'); setCredential(account.credential); }}
                   className="rounded-xl border border-slate-200 bg-white p-2.5 text-left transition hover:border-swiggy-orange hover:bg-orange-50/40"
                 >
                   <span className="block text-xs font-extrabold text-swiggy-ink">{account.label}</span>

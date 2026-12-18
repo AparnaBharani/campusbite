@@ -26,7 +26,9 @@ from auth import (
     logout_session,
     register_student,
     request_email_otp,
+    require_current_password,
     require_role,
+    reset_password,
     resolve_session,
     scale_memory_students,
     set_account_password,
@@ -65,6 +67,7 @@ from models import (
     OrderStatus,
     RegisterRequest,
     RequestOtpRequest,
+    ResetPasswordRequest,
     ResolveSupportTicketRequest,
     Role,
     SavedAddressRequest,
@@ -91,6 +94,7 @@ from offers import (
     PREORDER_SLOTS,
 )
 from payments import (
+    load_local_env,
     create_gateway_order,
     fetch_razorpay_payment,
     get_payment_config,
@@ -99,6 +103,7 @@ from payments import (
     verify_razorpay_signature,
     verify_webhook_signature,
 )
+from next_order import MIN_ORDERS, NextOrderModel
 from recommendations import fallback_memory_history, personalize_recommendations, predict_demand
 from redis_cache import (
     cache_delete_prefix,
@@ -119,6 +124,7 @@ from store import (
     db_delete_menu_item,
     db_fetch_demand_history,
     db_fetch_order,
+    db_fetch_order_sequences,
     db_fetch_visible_orders,
     db_get_stats,
     db_insert_menu_item,
@@ -452,16 +458,12 @@ async def auth_request_otp(body: RequestOtpRequest, request: Request) -> dict[st
         raise HTTPException(429, "Too many OTP requests from this network. Try again later.")
     if not await enforce_rate_limit(f"otp-req-email:{body.email.strip().lower()}", 5, 900):
         raise HTTPException(429, "Too many OTP requests for this email. Wait 15 minutes and try again.")
-    return await request_email_otp(body.email)
+    return await request_email_otp(body.email, body.purpose)
 
 
 @app.post("/api/auth/verify-otp-login", response_model=LoginResponse)
 async def auth_verify_otp_login(body: VerifyEmailOtpRequest, request: Request, response: Response) -> LoginResponse:
-    ip = _client_ip(request)
-    if not await enforce_rate_limit(f"otp-verify-ip:{ip}", 30, 900):
-        raise HTTPException(429, "Too many OTP verification attempts from this network. Try again later.")
-    if not await enforce_rate_limit(f"otp-verify-email:{body.email.strip().lower()}", 10, 900):
-        raise HTTPException(429, "Too many OTP attempts. Request a new code later.")
+    await _limit_code_attempts(request, body.email)
     token, account = await verify_email_otp(body.email, body.code)
     _set_session_cookie(response, token)
     return LoginResponse(token=token, role=account.role, name=account.name, credential=account.credential, canteens=list(account.canteens), rider_id=account.rider_id)
@@ -472,14 +474,32 @@ async def auth_login(body: LoginRequest, request: Request, response: Response) -
     ip = _client_ip(request)
     if not await enforce_rate_limit(f"login-ip:{ip}", 60, 300):
         raise HTTPException(429, "Too many sign-in attempts. Wait a few minutes and try again.")
+    if not await enforce_rate_limit(f"login-cred:{body.credential.strip().lower()}", 10, 300):
+        raise HTTPException(429, "Too many sign-in attempts for this account. Wait a few minutes and try again.")
     token, account = await login(body.credential, body.password)
     _set_session_cookie(response, token)
     return LoginResponse(token=token, role=account.role, name=account.name, credential=account.credential, canteens=list(account.canteens), rider_id=account.rider_id)
 
 
+async def _limit_code_attempts(request: Request, email: str) -> None:
+    if not await enforce_rate_limit(f"otp-verify-ip:{_client_ip(request)}", 30, 900):
+        raise HTTPException(429, "Too many verification attempts from this network. Try again later.")
+    if not await enforce_rate_limit(f"otp-verify-email:{email.strip().lower()}", 10, 900):
+        raise HTTPException(429, "Too many attempts. Request a new code later.")
+
+
 @app.post("/api/auth/register", response_model=LoginResponse)
-async def auth_register(body: RegisterRequest, response: Response) -> LoginResponse:
-    token, account = await register_student(body.credential, body.name, body.email, body.password)
+async def auth_register(body: RegisterRequest, request: Request, response: Response) -> LoginResponse:
+    await _limit_code_attempts(request, body.email)
+    token, account = await register_student(body.name, body.email, body.password, body.code)
+    _set_session_cookie(response, token)
+    return LoginResponse(token=token, role=account.role, name=account.name, credential=account.credential, canteens=list(account.canteens), rider_id=account.rider_id)
+
+
+@app.post("/api/auth/reset-password", response_model=LoginResponse)
+async def auth_reset_password(body: ResetPasswordRequest, request: Request, response: Response) -> LoginResponse:
+    await _limit_code_attempts(request, body.email)
+    token, account = await reset_password(body.email, body.code, body.password)
     _set_session_cookie(response, token)
     return LoginResponse(token=token, role=account.role, name=account.name, credential=account.credential, canteens=list(account.canteens), rider_id=account.rider_id)
 
@@ -501,6 +521,7 @@ async def auth_set_password(
     body: SetPasswordRequest,
     account: Account = Depends(current_account),
 ) -> dict[str, str]:
+    await require_current_password(account, body.current_password)
     await set_account_password(account, body.password)
     return {"message": "Password updated"}
 
@@ -655,6 +676,63 @@ async def get_recommendations(account: Account = Depends(current_account)) -> di
         "items": picked,
     }
     await cache_set(cache_key, payload, 300)
+    return payload
+
+
+_next_order_cache: dict[str, Any] = {}
+_next_order_lock = asyncio.Lock()
+NEXT_ORDER_RETRAIN_SEC = 600
+
+
+def _memory_order_sequences(student: str | None = None) -> list[dict[str, Any]]:
+    return [
+        {
+            "student": order["student"],
+            "created_at": order["created_at"],
+            "item_ids": [int(item["item_id"]) for item in order.get("items", [])],
+        }
+        for order in orders.values()
+        if order["status"] == OrderStatus.DELIVERED.value and student in (None, order["student"])
+    ]
+
+
+async def _next_order_model(current_menu: list[dict[str, Any]]) -> NextOrderModel:
+    """Campus-wide model, retrained at most every ten minutes or when the menu changes."""
+    menu_key = tuple((int(item["id"]), item["category"], item["canteen"]) for item in current_menu)
+    async with _next_order_lock:
+        cached = _next_order_cache.get("model")
+        if cached and _next_order_cache["menu_key"] == menu_key and time.monotonic() < _next_order_cache["expires"]:
+            return cached
+        sequences = await run_db(db_fetch_order_sequences) if is_db_enabled() else _memory_order_sequences()
+        model = await asyncio.to_thread(NextOrderModel.fit, sequences, current_menu)
+        _next_order_cache.update(model=model, menu_key=menu_key, expires=time.monotonic() + NEXT_ORDER_RETRAIN_SEC)
+        return model
+
+
+@app.get("/api/predictions/next-order")
+async def predict_next_order(account: Account = Depends(require_role(Role.STUDENT))) -> dict[str, Any]:
+    if is_db_enabled():
+        history = await run_db(db_fetch_order_sequences, account.credential)
+    else:
+        history = _memory_order_sequences(account.credential)
+    payload: dict[str, Any] = {
+        "ready": len(history) >= MIN_ORDERS,
+        "orders_seen": len(history),
+        "orders_needed": max(0, MIN_ORDERS - len(history)),
+        "trained_on": 0,
+        "items": [],
+    }
+    if not payload["ready"]:
+        return payload
+    if is_db_enabled():
+        current_menu = await run_db(db_load_menu)
+        signals = await run_db(store_student_delivery_signals, account.credential, menu_list=current_menu)
+    else:
+        current_menu = list(menu)
+        signals = store_student_delivery_signals(account.credential, mem_orders=orders, menu_list=current_menu)
+    model = await _next_order_model(current_menu)
+    payload["trained_on"] = model.examples
+    payload["items"] = model.predict(history, ratings=signals["item_ratings"], menu=current_menu)
     return payload
 
 
@@ -2178,6 +2256,91 @@ async def dispatch_simulate_burst(_: Account = Depends(require_role(Role.ADMIN))
     return {"created_order_ids": created_ids, "utilization": compute_fleet_utilization(orders, dispatcher.riders)}
 
 
+CALL_ACTIONS = {"invite", "accept", "reject", "busy", "end", "offer", "answer", "ice"}
+CALL_PAYLOAD_LIMIT = 32_000
+
+
+async def _send_call_signal(socket: WebSocket, message: dict[str, Any]) -> bool:
+    try:
+        await socket.send_json(message)
+        return True
+    except Exception:
+        connections.pop(socket, None)
+        return False
+
+
+async def relay_call_signal(websocket: WebSocket, account: Account, message: dict[str, Any]) -> None:
+    """Relay WebRTC signalling between the student and the rider of one active order. Audio never touches the server."""
+    order_id, call_id, action = message.get("order_id"), message.get("call_id"), message.get("action")
+    if (
+        not isinstance(order_id, str)
+        or not isinstance(call_id, str)
+        or not 8 <= len(call_id) <= 64
+        or not isinstance(action, str)
+        or action not in CALL_ACTIONS
+    ):
+        return
+    payload = message.get("payload")
+    if payload is not None and len(json.dumps(payload)) > CALL_PAYLOAD_LIMIT:
+        return
+    reply = {"type": "call_signal", "order_id": order_id, "call_id": call_id}
+
+    async def refuse(detail: str) -> None:
+        await _send_call_signal(websocket, {**reply, "action": "unavailable", "detail": detail})
+
+    try:
+        order = await allowed_order(order_id, account, (Role.STUDENT, Role.RIDER))
+    except HTTPException as exc:
+        await refuse(str(exc.detail))
+        return
+    closed = order["status"] in (OrderStatus.DELIVERED.value, OrderStatus.CANCELLED.value)
+    if not order.get("rider_id") or (closed and action in ("invite", "accept")):
+        await refuse("Calls are only available while a rider is on this order.")
+        return
+    if action == "invite" and not await enforce_rate_limit(f"call:{account.credential}:{order_id}", 8, 60):
+        await refuse("Too many call attempts. Wait a minute and try again.")
+        return
+
+    def is_peer(other: Account) -> bool:
+        if account.role == Role.STUDENT:
+            return other.role == Role.RIDER and other.rider_id == order["rider_id"]
+        return other.role == Role.STUDENT and other.credential == order["student"]
+
+    signal = {
+        **reply,
+        "action": action,
+        "from_name": account.name.split(" (")[0],
+        "payload": payload,
+    }
+    peers = [socket for socket, other in tuple(connections.items()) if is_peer(other)]
+    delivered = [await _send_call_signal(socket, signal) for socket in peers]
+    if action == "invite" and not any(delivered):
+        who = "Your rider" if account.role == Role.STUDENT else "The student"
+        await refuse(f"{who} is not online right now. Send a chat message instead.")
+    if action in ("accept", "reject"):
+        # Stop the ringing in this person's other open tabs.
+        for socket, other in tuple(connections.items()):
+            if socket is not websocket and other.credential == account.credential:
+                await _send_call_signal(socket, {**reply, "action": "handled"})
+
+
+@app.get("/api/calls/ice-servers")
+async def call_ice_servers(_: Account = Depends(require_role(Role.STUDENT, Role.RIDER))) -> dict[str, Any]:
+    local_env = load_local_env()
+
+    def env(name: str, default: str = "") -> str:
+        return (os.environ.get(name) or local_env.get(name) or default).strip()
+
+    servers: list[dict[str, Any]] = [{"urls": env("STUN_URL", "stun:stun.l.google.com:19302")}]
+    if env("TURN_URL"):
+        servers.append({
+            "urls": [url.strip() for url in env("TURN_URL").split(",") if url.strip()],
+            "username": env("TURN_USERNAME"),
+            "credential": env("TURN_CREDENTIAL"),
+        })
+    return {"ice_servers": servers}
+
+
 @app.websocket("/ws/live")
 async def live(websocket: WebSocket) -> None:
     token = websocket.query_params.get("token", "") or websocket.cookies.get("cc_session", "")
@@ -2195,6 +2358,9 @@ async def live(websocket: WebSocket) -> None:
                 message = json.loads(raw_message)
             except json.JSONDecodeError:
                 log.warning("Ignoring malformed live websocket message from %s", account.credential)
+                continue
+            if isinstance(message, dict) and message.get("type") == "call_signal":
+                await relay_call_signal(websocket, account, message)
                 continue
             if not isinstance(message, dict) or message.get("type") != "rider_location":
                 continue

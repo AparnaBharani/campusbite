@@ -24,6 +24,7 @@ import type {
 import LazyCampus3DMap from './LazyCampus3DMap';
 import { describeOrderTelemetry, formatDurationSec, formatPrepClock } from './SwiggyBrand';
 import UpiPaymentModal from './UpiPaymentModal';
+import { useVoiceCall } from './VoiceCall';
 
 interface Props {
   token: string;
@@ -56,7 +57,7 @@ export default function OrderTrackerModal({ token, order, orders, campus, live, 
   const [sandboxSession, setSandboxSession] = useState<PaymentOrderSession | null>(null);
   const [messages, setMessages] = useState<OrderMessage[]>([]);
   const [chatInput, setChatInput] = useState('');
-  const [callRevealed, setCallRevealed] = useState(false);
+  const { startCall, inCall } = useVoiceCall();
   const [existingReview, setExistingReview] = useState<OrderReview | null>(order.review ?? null);
   const [foodRating, setFoodRating] = useState(5);
   const [riderRating, setRiderRating] = useState(5);
@@ -484,15 +485,18 @@ export default function OrderTrackerModal({ token, order, orders, campus, live, 
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <div className="font-extrabold text-swiggy-ink">Chat / Call {order.rider_name ?? order.rider_id}</div>
-                  <div className="text-[11px] text-swiggy-slate">Masked campus intercom relay for safe coordination</div>
+                  <div className="text-[11px] text-swiggy-slate">In-app call and chat. Your phone number is never shared.</div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setCallRevealed((v) => !v)}
-                  className="rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-[11px] font-extrabold text-swiggy-ink hover:border-swiggy-orange"
-                >
-                  {callRevealed ? `📞 Relay: +91-80-MASK-${order.rider_id.slice(-2)}74` : '📞 Masked Call'}
-                </button>
+                {order.status !== 'DELIVERED' && (
+                  <button
+                    type="button"
+                    disabled={inCall}
+                    onClick={() => startCall(order.id, order.rider_name ?? order.rider_id ?? 'Rider')}
+                    className="rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-[11px] font-extrabold text-swiggy-ink hover:border-swiggy-orange disabled:opacity-50"
+                  >
+                    📞 Call rider
+                  </button>
+                )}
               </div>
               {messages.length > 0 && (
                 <div className="mt-3 max-h-32 space-y-1.5 overflow-y-auto rounded-xl bg-white p-2.5 border border-slate-100">

@@ -52,7 +52,8 @@ class UnifiedFeatureTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(99, ids)
 
     async def test_auth_logout_revocation_and_staff_password_enforcement(self) -> None:
-        tok, acc = await auth.login("CB.SC.U4AIE24220")
+        with patch.dict(os.environ, {"DEMO_STUDENT_PASSWORD": "demo-pass"}, clear=False):
+            tok, acc = await auth.login("CB.SC.U4AIE24220", "demo-pass")
         self.assertIsNotNone(await auth.resolve_session(tok))
         await auth.logout_session(tok)
         self.assertIsNone(await auth.resolve_session(tok))

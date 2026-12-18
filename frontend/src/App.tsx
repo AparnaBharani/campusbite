@@ -7,6 +7,7 @@ import CanteenDashboard from './components/CanteenDashboard';
 import RiderDashboard from './components/RiderDashboard';
 import AdminDashboard from './components/AdminDashboard';
 import { SwiggyPinLogo } from './components/SwiggyBrand';
+import VoiceCallProvider from './components/VoiceCall';
 
 const SESSION_KEY = 'campus-connect-session-v1';
 function readSession(): Session | null {
@@ -42,7 +43,7 @@ export default function App() {
     cartCount: 0,
     walletBalance: 150,
   });
-  const { snapshot, connected, liveError, sendLocation } = useLive(session?.token ?? null, campus);
+  const { snapshot, connected, liveError, sendLocation, sendCallSignal, callSignalRef } = useLive(session?.token ?? null, campus);
 
   const navigate = useCallback((nextPath: string, replace = false) => {
     if (window.location.pathname !== nextPath) {
@@ -147,6 +148,7 @@ export default function App() {
   const activeOrdersCount = orders.filter((o) => !['DELIVERED', 'CANCELLED'].includes(o.status)).length;
 
   return (
+    <VoiceCallProvider token={session.token} sendSignal={sendCallSignal} signalHandlerRef={callSignalRef}>
     <div className="flex min-h-screen flex-col bg-white">
       {/* Swiggy-inspired Sticky White Top Navbar */}
       <header className="sticky top-0 z-30 border-b border-slate-100 bg-white shadow-nav">
@@ -356,5 +358,6 @@ export default function App() {
         </div>
       </footer>
     </div>
+    </VoiceCallProvider>
   );
 }

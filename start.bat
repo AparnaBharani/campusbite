@@ -19,6 +19,8 @@ echo Installing Campus Connect frontend dependencies from its lockfile...
 call npm ci --prefix frontend
 if errorlevel 1 exit /b %errorlevel%
 
+call backend\.venv\Scripts\python.exe backend\setup_local.py db --start-only
+
 echo Starting FastAPI at http://localhost:8000
 start "Campus Connect Backend" /D "%~dp0" cmd /k "backend\.venv\Scripts\python.exe -m uvicorn main:app --app-dir backend --host 0.0.0.0 --port 8000"
 echo Starting Vite at http://localhost:5173
