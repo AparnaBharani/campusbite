@@ -181,3 +181,62 @@ async def publish_dispatch_event(event: dict[str, Any]) -> None:
             await _redis_client.publish("campus-connect:dispatch:events", json.dumps(event))
         except Exception:
             pass
+
+
+WORKER_ID = f"{os.getpid()}-{int(time.time() * 1000)}"
+_CALL_CHANNEL = "campus-connect:calls:signals"
+_call_sub_task: asyncio.Task[None] | None = None
+
+
+async def publish_call_signal(envelope: dict[str, Any]) -> None:
+    if _redis_client is not None:
+        try:
+            await _redis_client.publish(_CALL_CHANNEL, json.dumps({**envelope, "_worker": WORKER_ID}))
+        except Exception:
+            pass
+
+
+async def start_call_signal_listener(handler: Any) -> None:
+    global _call_sub_task
+    if _redis_client is None or _call_sub_task is not None:
+        return
+
+    async def _listen() -> None:
+        pubsub = None
+        try:
+            pubsub = _redis_client.pubsub()
+            await pubsub.subscribe(_CALL_CHANNEL)
+            async for item in pubsub.listen():
+                if not isinstance(item, dict) or item.get("type") != "message":
+                    continue
+                raw = item.get("data")
+                if not isinstance(raw, str):
+                    continue
+                data = json.loads(raw)
+                if data.get("_worker") == WORKER_ID:
+                    continue
+                await handler(data)
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            log.debug("Redis call pub/sub listener stopped: %s", exc)
+        finally:
+            if pubsub is not None:
+                try:
+                    await pubsub.unsubscribe(_CALL_CHANNEL)
+                    await pubsub.aclose()
+                except Exception:
+                    pass
+
+    _call_sub_task = asyncio.create_task(_listen(), name="campus-call-signal-sub")
+
+
+async def stop_call_signal_listener() -> None:
+    global _call_sub_task
+    if _call_sub_task is not None:
+        _call_sub_task.cancel()
+        try:
+            await _call_sub_task
+        except asyncio.CancelledError:
+            pass
+        _call_sub_task = None

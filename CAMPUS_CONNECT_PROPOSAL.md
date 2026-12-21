@@ -29,7 +29,7 @@ Residential university campuses such as **Amrita Vishwa Vidyapeetham, Ettimadai*
 
 ## 2. Proposed Solution
 
-**Campus Connect** is a full-stack, multi-role **hyperlocal campus delivery marketplace and intelligent dispatch simulator** purpose-built around Swiggy’s real-world logistics architecture. Rather than a static mockup, the prototype runs four synchronized role consoles backed by a FastAPI optimization engine, real-time WebSockets (`/ws/live` with HTTP polling fallback), MapLibre 3D campus mapping, and PostgreSQL (`001_campus_connect.sql`, `002_menu_prep_minutes.sql`).
+**Campus Connect** is a full-stack, multi-role **hyperlocal campus delivery marketplace and intelligent dispatch simulator** purpose-built around Swiggy’s real-world logistics architecture. Rather than a static mockup, the prototype runs four synchronized role consoles backed by a FastAPI optimization engine, real-time WebSockets (`/ws/live` with HTTP polling fallback), MapLibre 3D campus mapping, Redis pub/sub & caching, and PostgreSQL (migrations `001`–`010`).
 
 ### Key Implemented Innovations
 
@@ -51,7 +51,7 @@ Residential university campuses such as **Amrita Vishwa Vidyapeetham, Ettimadai*
 
 #### C. Multi-Mode UPI Checkout & Safety Guards (`backend/payments.py`, `UpiPaymentModal.tsx`)
 - Supports **Razorpay UPI** (signature + payment amount/order verification), **Direct UPI QR + 12-Digit UTR Canteen Verification** (with duplicate UTR replay block via unique index `orders_unique_utr_idx`), and **Sandbox UPI** for rapid testing across `Google Pay`, `PhonePe`, `Paytm`, and custom VPAs.
-- Enforces **one active order per student** (`orders_one_active_per_student_idx` + API guard) to prevent cart-spam abuse during peak surges, plus a spoken **4-digit Delivery OTP** on drop-off.
+- Enforces **daily order caps & safety guards**: students are capped at **2 orders/day**, riders are capped at **15 orders/day** (with weekly **100+** and monthly **300+** milestone badges), **MBA Canteen is strictly Pure Veg**, an integrated order calendar runs across all 4 portals, and every handover uses a spoken **4-digit Delivery OTP**.
 
 #### D. 3D Campus Map, Client-Side Road Routing & Live Rider GPS (`Campus3DMap.tsx`, `campusRouting.ts`, `RiderDashboard.tsx`)
 - Renders OpenStreetMap road networks and 3D campus buildings (`frontend/public/amrita_campus.geojson` + MapLibre GL) with road-snapped routes and real-time rider telemetry—supporting both live browser GPS (`navigator.geolocation.watchPosition`) and `@turf/turf` route simulation.
@@ -61,7 +61,7 @@ Residential university campuses such as **Amrita Vishwa Vidyapeetham, Ettimadai*
 ## 3. User Journey & Experience
 
 ### 1. Student Journey (`StudentDashboard.tsx`, `OrderTrackerModal.tsx`)
-1. **Onboard / Sign In:** Signs in with university roll number (e.g., `CB.SC.U4AIE24220` from the 1,200–9,000 student directory) or registers a new student account (`POST /api/auth/register`).
+1. **Onboard / Sign In:** Signs in with verified campus email (`@cb.students.amrita.edu`, `@cb.amrita.edu`, etc.) or demo roll number (`CB.SC.U4AIE24220` when `DEMO_STUDENT_PASSWORD` is configured), with password + emailed 6-digit OTP verification and Forgot Password reset.
 2. **Browse & Build Single-Canteen Cart:** Selects `Main Canteen`, `IT Canteen`, or `MBA Canteen`. Only live *In Stock* items appear, with price and `~Xm prep` tags reflecting the canteen partner’s latest edits.
 3. **Peak-Hour Slot Awareness:** If campus fleet utilization crosses `75%`, a **Peak-Hour Surge** banner appears, offering recommended delivery slots (`Next Window 20–30 min` or `Off-Peak 30–40 min`) alongside `Immediate (10–20 min)`.
 4. **Swiggy-Style UPI Payment:** Chooses `Google Pay`, `PhonePe`, `Paytm`, or `UPI ID` in the cart and pays `Item Total + ₹25 Campus Delivery`. Once paid (`PAID`), the order enters prep immediately—eliminating unpaid queue hoarding.
@@ -97,7 +97,7 @@ Residential university campuses such as **Amrita Vishwa Vidyapeetham, Ettimadai*
 | **Rider Productivity & Cost Savings** | Exact Bipartite Matching (`w1=1.5` first mile) + VRP-Lite Batching (`<= 220m` adjacent gates, `batch_bonus = 1.0`) doubles deliveries per rider during rush windows (`5 riders × 2 batch = 10 active capacity`). | Enables sustainable unit economics even on ₹45–₹95 campus baskets by cutting deadhead meters per order and raising orders-per-rider-hour by **~35–60% (projected)** during break peaks. |
 | **Fleet Fairness & Partner Retention** | Fatigue term (`w3 = 2.0 * completedDeliveriesToday`) spreads earnings evenly across Riders 01–05; JIT Hold eliminates unpaid counter wait time. | Prevents top-rider burnout and idle-time attrition, improving rider shift retention without inflating base pay guarantees. |
 | **Canteen Revenue & Zero Stockouts** | Self-serve Menu Editor (`CanteenDashboard.tsx`), Direct UPI UTR verification, prep-time control, and Top Dishes/Gate Insights. | Increases canteen throughput during 15-minute breaks without counter crowding and eliminates manual cancellation penalties from sold-out items. |
-| **Ecosystem Funnel into Swiggy Main** | Verified campus user base (`@cb.students.amrita.edu`) + Phase 2 gate-relay readiness. | Builds early **Swiggy / Swiggy One** lifetime value (LTV) and unlocks Phase 2 **Outside Restaurant Last-Mile Relay** into restricted campuses. |
+| **Ecosystem Funnel into Swiggy Main** | Verified campus user base (`@cb.students.amrita.edu`, `@cb.amrita.edu`, etc.) + Phase 2 gate-relay readiness. | Builds early **Swiggy / Swiggy One** lifetime value (LTV) and unlocks Phase 2 **Outside Restaurant Last-Mile Relay** into restricted campuses. |
 
 ---
 
@@ -107,7 +107,7 @@ Residential university campuses such as **Amrita Vishwa Vidyapeetham, Ettimadai*
 
 | Phase | Timeline *(Est.)* | Scope & Key Milestones |
 | :--- | :--- | :--- |
-| **Phase 0: Staging & DB Hardening** *(Current State + Neon Setup)* | Weeks 1–2 | - Connect cloud **Neon Postgres** `DATABASE_URL` (`001_campus_connect.sql`, `002_menu_prep_minutes.sql`) across local + Vercel (`https://campus-connect-silk-alpha.vercel.app`).<br>- Configure production Razorpay merchant keys (`RAZORPAY_KEY_ID`, `RAZORPAY_WEBHOOK_SECRET`) or approved canteen VPAs (`MERCHANT_UPI_VPA`).<br>- Enforce password hashes/OTP auth for all production accounts. |
+| **Phase 0: Staging & DB Hardening** *(Current State + Neon Setup)* | Weeks 1–2 | - Connect cloud **Neon Postgres** `DATABASE_URL` (migrations `001`–`010`) across local + Vercel (`https://campus-connect-silk-alpha.vercel.app`).<br>- Configure production Razorpay merchant keys (`RAZORPAY_KEY_ID`, `RAZORPAY_WEBHOOK_SECRET`) or approved canteen VPAs (`MERCHANT_UPI_VPA`).<br>- Configure real SMTP (`Gmail` / `Outlook` / `Brevo`) and enforce password hashes/OTP auth for all production accounts. |
 | **Phase 1: Single-Canteen & Peak-Window Pilot** *(Amrita Ettimadai)* | Weeks 3–6 | - Onboard **Main Canteen (`MC`)**, **IT Canteen (`IT`)**, and **MBA Canteen (`MBA`)** counters with tablet/browser Partner Hub.<br>- Pilot with **5 campus riders** (`RIDER-01`–`RIDER-05`, part-time student/campus-cleared runners) serving 4 primary hostel gates during lunch (12:00–2:30 PM) and evening snacks (4:00–6:30 PM).<br>- Run live JIT Hold calibration and collect actual kitchen prep durations to tune `prep_minutes`. |
 | **Phase 2: Campus-Wide Expansion & Outside Restaurant Relay** | Weeks 7–12 | - Scale student onboarding from **1,200 -> 9,000+ users** across all 11 Bhavanam gates and Academic Blocks.<br>- Activate **Phase 2 Outside Relay**: Swiggy city riders drop external restaurant parcels at `Amritam Gate`, triggering an internal Campus Connect bipartite dispatch hop into hostels.<br>- Add automated Peak Surge delivery slot throttling at `>= 75%` utilization. |
 | **Phase 3: Multi-Campus Playbook & Production Infra** | Months 4–6 | - Migrate `DispatchTracker` spatial lookups to **Redis GeoHash** (`GEOADD`/`GEOSEARCH`), stream SAGA events via **Apache Kafka** partitioned by `order_id` (see [LOAD_BALANCING_ARCHITECTURE.md](./LOAD_BALANCING_ARCHITECTURE.md)), replace fixed `MENU_PREP_MINUTES` with ML prep-time prediction, and scale bipartite matching to Hungarian $\mathcal{O}(N^3)$ for large campuses (VIT, SRM, IITs, NITs). |

@@ -3,9 +3,48 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass, field
+from datetime import date, datetime, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from campus_map import CANTEENS, CENTER, DESTINATIONS
+
+_IST = ZoneInfo("Asia/Kolkata")
+
+
+def is_order_scheduled_hold(order: dict[str, Any], now: float | None = None) -> tuple[bool, str | None]:
+    """Return (held, badge) if an order is scheduled for a future calendar date/time or unready preorder."""
+    if bool(order.get("ready_for_pickup")):
+        return False, None
+    now_ts = time.time() if now is None else now
+    now_ist = datetime.fromtimestamp(now_ts, tz=_IST)
+    prep_buffer_sec = float(order.get("prep_duration_sec") or (int(order.get("prep_minutes") or 6) * 60)) + 300.0
+
+    raw_for = str(order.get("scheduled_for") or "").strip()
+    if raw_for:
+        try:
+            dt = datetime.fromisoformat(raw_for.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=_IST)
+            dt_ist = dt.astimezone(_IST)
+            if (dt_ist.timestamp() - now_ts) > prep_buffer_sec:
+                return True, f"Scheduled Hold · {dt_ist.strftime('%d %b %I:%M %p')}"
+            return False, None
+        except ValueError:
+            pass
+
+    raw_date = str(order.get("scheduled_date") or "").strip()
+    if len(raw_date) == 10:
+        try:
+            sched_d = date.fromisoformat(raw_date)
+            if sched_d > now_ist.date():
+                return True, f"Scheduled Hold · {sched_d.isoformat()}"
+        except ValueError:
+            pass
+
+    if bool(order.get("is_preorder")):
+        return True, f"Preorder Hold · {order.get('preorder_slot') or 'Scheduled'}"
+    return False, None
 
 
 def _lnglat_to_xy(lng: float, lat: float) -> tuple[float, float]:
@@ -246,12 +285,12 @@ def compute_jit_status(
     est_delivery_min = compute_delivery_time_estimate(
         assignment_delay_min, min_first_mile, remaining_prep_min, last_mile_min
     )
-    preorder_held = bool(order.get("is_preorder")) and not bool(order.get("ready_for_pickup"))
-    ready_to_dispatch = (jit_hold_min <= 0.01) and not preorder_held
+    sched_held, sched_badge = is_order_scheduled_hold(order, now_ts)
+    ready_to_dispatch = (jit_hold_min <= 0.01) and not sched_held
     wait_label = max(1, math.ceil(jit_hold_min)) if jit_hold_min > 0.01 else 0
     jit_badge = (
-        f"Preorder Hold · {order.get('preorder_slot') or 'Scheduled'}"
-        if preorder_held
+        (sched_badge or "Scheduled Hold")
+        if sched_held
         else ("Ready for Dispatch" if ready_to_dispatch else f"JIT Hold (Wait {wait_label}m)")
     )
     return {

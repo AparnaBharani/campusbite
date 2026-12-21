@@ -4,7 +4,7 @@ import { notifyBrowser, playNotificationChime } from '../notifications';
 import type { CallAction, CallSignal } from '../types';
 
 type Phase = 'calling' | 'incoming' | 'connecting' | 'active' | 'ended';
-interface Call { orderId: string; callId: string; peerName: string; phase: Phase; detail?: string; startedAt?: number }
+interface Call { orderId: string; callId: string; peerName: string; phase: Phase; detail?: string; startedAt?: number; listenOnly?: boolean }
 interface VoiceCallApi { startCall: (orderId: string, peerName: string) => void; inCall: boolean }
 
 const RING_TIMEOUT_MS = 35_000;
@@ -83,28 +83,32 @@ export default function VoiceCallProvider({ token, sendSignal, signalHandlerRef,
 
   const isCurrent = (callId: string) => callRef.current?.callId === callId && callRef.current.phase !== 'ended';
 
-  /** Opens the mic for this call; returns false (and ends the call) if that is impossible. */
-  const attachMicrophone = useCallback(async (callId: string, onFailure?: CallAction) => {
+  /** Opens the mic for this call, falling back to listen-only when no mic is available. */
+  const attachMicrophone = useCallback(async (callId: string, _onFailure?: CallAction): Promise<'mic' | 'listen_only' | null> => {
     try {
       const stream = await openMicrophone();
       if (!isCurrent(callId)) {
         stream.getTracks().forEach((track) => track.stop());
-        return false;
+        return null;
       }
       micRef.current = stream;
-      return true;
-    } catch (err) {
-      if (isCurrent(callId)) finish(err instanceof Error ? err.message : 'Could not open the microphone.', onFailure);
-      return false;
+      return 'mic';
+    } catch {
+      if (!isCurrent(callId)) return null;
+      return 'listen_only';
     }
-  }, [finish]);
+  }, []);
 
   const createPeer = useCallback(async (callId: string): Promise<RTCPeerConnection | null> => {
     const { ice_servers } = await getIceServers(token);
-    if (!isCurrent(callId) || !micRef.current) return null;
+    if (!isCurrent(callId)) return null;
     const peer = new RTCPeerConnection({ iceServers: ice_servers });
     peerRef.current = peer;
-    for (const track of micRef.current.getTracks()) peer.addTrack(track, micRef.current);
+    if (micRef.current) {
+      for (const track of micRef.current.getTracks()) peer.addTrack(track, micRef.current);
+    } else if (typeof peer.addTransceiver === 'function') {
+      peer.addTransceiver('audio', { direction: 'recvonly' });
+    }
     peer.onicecandidate = ({ candidate }) => { if (candidate && isCurrent(callId)) signal('ice', candidate.toJSON()); };
     peer.ontrack = ({ streams }) => {
       if (!audioRef.current) return;
@@ -133,8 +137,11 @@ export default function VoiceCallProvider({ token, sendSignal, signalHandlerRef,
     window.clearTimeout(timerRef.current);
     const callId = crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
     update({ orderId, callId, peerName, phase: 'calling' });
-    void attachMicrophone(callId).then((ready) => {
-      if (!ready) return;
+    void attachMicrophone(callId).then((audioMode) => {
+      if (!audioMode) return;
+      if (audioMode === 'listen_only' && callRef.current && callRef.current.callId === callId) {
+        update({ ...callRef.current, listenOnly: true });
+      }
       if (!signal('invite')) finish('Live connection is unavailable. Wait for it to reconnect and try again.');
       else expireAfter(RING_TIMEOUT_MS, `${peerName} did not answer.`, 'end');
     });
@@ -145,7 +152,11 @@ export default function VoiceCallProvider({ token, sendSignal, signalHandlerRef,
     if (current?.phase !== 'incoming') return;
     update({ ...current, phase: 'connecting' });
     window.clearTimeout(timerRef.current);
-    if (!(await attachMicrophone(current.callId, 'reject'))) return;
+    const audioMode = await attachMicrophone(current.callId, 'reject');
+    if (!audioMode) return;
+    if (audioMode === 'listen_only' && callRef.current) {
+      update({ ...callRef.current, listenOnly: true });
+    }
     signal('accept');
     expireAfter(CONNECT_TIMEOUT_MS, 'Could not connect the audio. This network may block direct calls.', 'end');
   }, [attachMicrophone, expireAfter, signal, update]);
@@ -246,10 +257,10 @@ export default function VoiceCallProvider({ token, sendSignal, signalHandlerRef,
   const value = useMemo(() => ({ startCall, inCall }), [startCall, inCall]);
   const seconds = call?.startedAt ? Math.floor((Date.now() - call.startedAt) / 1000) : 0;
   const status = !call ? '' : {
-    calling: 'Ringing…',
+    calling: call.listenOnly ? 'Ringing… (listen-only, no mic)' : 'Ringing…',
     incoming: `Incoming call · Order #${call.orderId}`,
-    connecting: 'Connecting…',
-    active: `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`,
+    connecting: call.listenOnly ? 'Connecting… (listen-only, no mic)' : 'Connecting…',
+    active: `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}${call.listenOnly ? ' · Listen-only' : ''}`,
     ended: call.detail ?? 'Call ended.',
   }[call.phase];
 
@@ -272,7 +283,7 @@ export default function VoiceCallProvider({ token, sendSignal, signalHandlerRef,
                 <button type="button" onClick={() => finish('Call declined.', 'reject')} className="flex-1 rounded-xl bg-red-600 py-2.5 text-xs font-extrabold">Decline</button>
               </>
             )}
-            {call.phase === 'active' && (
+            {call.phase === 'active' && !call.listenOnly && (
               <button type="button" aria-pressed={muted} onClick={toggleMute} className="flex-1 rounded-xl bg-white/15 py-2.5 text-xs font-extrabold">{muted ? 'Unmute' : 'Mute'}</button>
             )}
             {(call.phase === 'calling' || call.phase === 'connecting' || call.phase === 'active') && (

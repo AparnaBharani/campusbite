@@ -2,7 +2,7 @@
 setlocal
 cd /d "%~dp0"
 
-echo Starting the Campus Connect React/Vite + FastAPI demo (ports 5173 and 8000).
+echo Starting the Campus Connect React/Vite + FastAPI app (ports 5173 and 8000).
 echo Do not use root "npm start" for this flow; that starts the separate legacy Express app on port 3000.
 
 if not exist backend\.venv\Scripts\python.exe (
@@ -19,7 +19,13 @@ echo Installing Campus Connect frontend dependencies from its lockfile...
 call npm ci --prefix frontend
 if errorlevel 1 exit /b %errorlevel%
 
-call backend\.venv\Scripts\python.exe backend\setup_local.py db --start-only
+findstr /C:"15433" backend\.env >nul 2>&1
+if not errorlevel 1 (
+    echo Detected local private DB on port 15433; starting it via setup_local.py...
+    call backend\.venv\Scripts\python.exe backend\setup_local.py db --start-only
+) else (
+    echo Using DATABASE_URL from backend\.env (skipping port 15433 private DB starter).
+)
 
 echo Starting FastAPI at http://localhost:8000
 start "Campus Connect Backend" /D "%~dp0" cmd /k "backend\.venv\Scripts\python.exe -m uvicorn main:app --app-dir backend --host 0.0.0.0 --port 8000"

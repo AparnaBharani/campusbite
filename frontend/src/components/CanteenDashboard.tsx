@@ -14,6 +14,7 @@ import { notifyBrowser, playNotificationChime, requestNotificationPermission } f
 import type { CancelReason, LiveSnapshot, MenuItem, Order, OrderReview, Session } from '../types';
 import CampusCalendarWidget from './CampusCalendarWidget';
 import { FoodArtwork } from './FoodArtwork';
+import StaffPasswordBanner from './StaffPasswordBanner';
 import ToastStack, { type ToastItem } from './ToastStack';
 
 interface Props {
@@ -484,6 +485,7 @@ export default function CanteenDashboard({ session, orders, live, onRefresh }: P
           {error}
         </div>
       )}
+      <StaffPasswordBanner session={session} />
 
       {/* Primary Section Tabs */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">

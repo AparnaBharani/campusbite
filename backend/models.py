@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import re
 from enum import Enum
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+_E164_RE = re.compile(r"^\+[1-9]\d{6,14}$")
+_USERNAME_RE = re.compile(r"^[a-zA-Z0-9._-]{3,40}$")
 
 
 class Role(str, Enum):
@@ -54,16 +58,35 @@ class SetPasswordRequest(BaseModel):
     current_password: str | None = Field(default=None, max_length=128)
 
 
+class ForgotPasswordRequest(BaseModel):
+    identifier: str = Field(min_length=2, max_length=160)
+    target: Literal["college", "personal", "both"] = "college"
+
+
 class ResetPasswordRequest(BaseModel):
-    email: str = Field(min_length=5, max_length=120)
+    email: str | None = Field(default=None, min_length=5, max_length=160)
+    identifier: str | None = Field(default=None, min_length=2, max_length=160)
     code: str = Field(pattern=r"^\d{6}$")
     password: str = Field(min_length=8, max_length=128)
 
+    @model_validator(mode="after")
+    def require_email_or_identifier(self) -> "ResetPasswordRequest":
+        if not (self.email or self.identifier):
+            raise ValueError("Provide an email or account identifier")
+        return self
 
-class RegisterRequest(ResetPasswordRequest):
-    """The roll number is taken from the verified campus mailbox, so nobody can claim someone else's."""
+
+class RegisterRequest(BaseModel):
+    """Register a student with college_email (required), optional personal_email, username, and E.164 phone."""
 
     name: str = Field(min_length=2, max_length=80)
+    email: str | None = Field(default=None, min_length=5, max_length=160)
+    college_email: str | None = Field(default=None, min_length=5, max_length=160)
+    personal_email: str | None = Field(default=None, max_length=160)
+    username: str | None = Field(default=None, max_length=40)
+    phone: str | None = Field(default=None, max_length=20)
+    code: str = Field(pattern=r"^\d{6}$")
+    password: str = Field(min_length=8, max_length=128)
 
     @field_validator("name")
     @classmethod
@@ -71,6 +94,65 @@ class RegisterRequest(ResetPasswordRequest):
         cleaned = value.strip()
         if len(cleaned) < 2:
             raise ValueError("Enter your name")
+        return cleaned
+
+    @field_validator("phone")
+    @classmethod
+    def check_phone(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        cleaned = value.strip().replace(" ", "")
+        if not _E164_RE.match(cleaned):
+            raise ValueError("Phone must be in E.164 format (e.g. +919876543210)")
+        return cleaned
+
+    @field_validator("username")
+    @classmethod
+    def check_username(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        cleaned = value.strip().lower()
+        if not _USERNAME_RE.match(cleaned):
+            raise ValueError("Username must be 3-40 characters (letters, digits, ., _, -)")
+        return cleaned
+
+    @model_validator(mode="after")
+    def sync_college_email(self) -> "RegisterRequest":
+        primary = (self.college_email or self.email or "").strip().lower()
+        if not primary:
+            raise ValueError("College email is required")
+        self.college_email = primary
+        self.email = primary
+        if self.personal_email is not None:
+            p = self.personal_email.strip().lower()
+            self.personal_email = p or None
+        return self
+
+
+class ProfileUpdateRequest(BaseModel):
+    username: str | None = Field(default=None, max_length=40)
+    college_email: str | None = Field(default=None, max_length=160)
+    personal_email: str | None = Field(default=None, max_length=160)
+    phone: str | None = Field(default=None, max_length=20)
+
+    @field_validator("phone")
+    @classmethod
+    def check_phone(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        cleaned = value.strip().replace(" ", "")
+        if not _E164_RE.match(cleaned):
+            raise ValueError("Phone must be in E.164 format (e.g. +919876543210)")
+        return cleaned
+
+    @field_validator("username")
+    @classmethod
+    def check_username(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        cleaned = value.strip().lower()
+        if not _USERNAME_RE.match(cleaned):
+            raise ValueError("Username must be 3-40 characters (letters, digits, ., _, -)")
         return cleaned
 
 
@@ -81,6 +163,15 @@ class LoginResponse(BaseModel):
     credential: str
     canteens: list[str] = []
     rider_id: str | None = None
+    has_password: bool = False
+
+
+class LocalSmtpSetupRequest(BaseModel):
+    mode: Literal["gmail", "outlook", "brevo", "mailpit"] = "gmail"
+    smtp_user: str = Field(default="", max_length=160)
+    smtp_password: str = Field(default="", max_length=256)
+    smtp_from: str = Field(default="", max_length=200)
+    test_recipient: str = Field(default="", max_length=160)
 
 
 class AddonSelectionInput(BaseModel):

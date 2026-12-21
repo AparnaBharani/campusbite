@@ -10,6 +10,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator, TypeVar
 
+import bcrypt
+
 from payments import load_local_env
 
 log = logging.getLogger("campusbite.db")
@@ -47,17 +49,20 @@ DEFAULT_RIDERS = [
     ("RIDER-03", "Karthik"),
     ("RIDER-04", "Deepak"),
     ("RIDER-05", "Vikram"),
-    ("RIDER-06", "Suresh"),
-    ("RIDER-07", "Pranav"),
-    ("RIDER-08", "Nithin"),
-    ("RIDER-09", "Manoj"),
-    ("RIDER-10", "Sanjay"),
-    ("RIDER-11", "Harish"),
-    ("RIDER-12", "Kiran"),
 ]
 
+CORE_STUDENT_USERNAMES: dict[str, str] = {
+    "CB.SC.U4AIE24220": "ishu",
+    "CB.SC.U4CSE24107": "aparna",
+    "CB.ME.U4MEE23090": "thanur",
+    "CB.AI.U4AID26004": "valli",
+}
+
 CORE_ACCOUNTS = [
-    ("CB.SC.U4AIE24220", "cb.sc.u4aie24220@cb.students.amrita.edu", "Student (CB.SC.U4AIE24220)", "STUDENT", [], None),
+    ("CB.SC.U4AIE24220", "cb.sc.u4aie24220@cb.students.amrita.edu", "Ishu", "STUDENT", [], None),
+    ("CB.SC.U4CSE24107", "cb.sc.u4cse24107@cb.students.amrita.edu", "Aparna", "STUDENT", [], None),
+    ("CB.ME.U4MEE23090", "cb.me.u4mee23090@cb.students.amrita.edu", "Thanur", "STUDENT", [], None),
+    ("CB.AI.U4AID26004", "cb.ai.u4aid26004@cb.students.amrita.edu", "Valli", "STUDENT", [], None),
     ("MC", "mc.canteen@amrita.edu", "Main Canteen Partner (MC)", "CANTEEN", ["Main Canteen"], None),
     ("IT", "it.canteen@amrita.edu", "IT Canteen Partner (IT)", "CANTEEN", ["IT Canteen"], None),
     ("MBA", "mba.canteen@amrita.edu", "MBA Canteen Partner (MBA)", "CANTEEN", ["MBA Canteen"], None),
@@ -98,13 +103,14 @@ def hash_session_token(token: str) -> str:
 
 
 def hash_password(password: str) -> str:
-    salt = secrets.token_bytes(16)
-    derived = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=16384, r=8, p=1)
-    return f"scrypt${salt.hex()}${derived.hex()}"
+    """Hash password with bcrypt (cost 12)."""
+    return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt(rounds=12)).decode("ascii")
 
 
 def verify_password(password: str, stored_hash: str) -> bool:
     try:
+        if stored_hash.startswith(("$2a$", "$2b$", "$2y$")):
+            return bcrypt.checkpw(password.encode("utf-8"), stored_hash.encode("ascii"))
         scheme, salt_hex, digest_hex = stored_hash.split("$", 2)
         if scheme != "scrypt":
             return False
@@ -245,18 +251,21 @@ def _seed_initial_data(conn: Any, *, seed_count: int = DEFAULT_SEED_USERS) -> No
         )
 
     for cred, email, name, role, canteens, rider_id in CORE_ACCOUNTS:
+        uname = CORE_STUDENT_USERNAMES.get(cred, cred.lower())
         conn.execute(
             """
-            INSERT INTO users (credential, email, name, role, canteens, rider_id)
-            VALUES (%s, %s, %s, %s, %s, %s)
+            INSERT INTO users (credential, username, email, college_email, name, role, canteens, rider_id)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (credential) DO UPDATE SET
+              username = EXCLUDED.username,
               email = EXCLUDED.email,
+              college_email = EXCLUDED.college_email,
               name = EXCLUDED.name,
               role = EXCLUDED.role,
               canteens = EXCLUDED.canteens,
               rider_id = EXCLUDED.rider_id
             """,
-            (cred, email, name, role, canteens, rider_id),
+            (cred, uname, email, email.lower(), name, role, canteens, rider_id),
         )
 
     existing_students = conn.execute("SELECT COUNT(*) AS cnt FROM users WHERE role = 'STUDENT'").fetchone()["cnt"]

@@ -20,8 +20,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from auth import (
     Account,
     _MEM_USERS,
+    account_has_password_by_credential,
     current_account,
     extract_session_token,
+    forgot_password_otp,
+    get_user_profile,
     login,
     logout_session,
     register_student,
@@ -29,10 +32,13 @@ from auth import (
     require_current_password,
     require_role,
     reset_password,
+    reset_password_by_identifier,
     resolve_session,
     scale_memory_students,
     set_account_password,
     smtp_status,
+    update_user_profile,
+    validate_smtp_startup_warning,
     verify_email_otp,
 )
 from campus_map import CANTEENS, DESTINATIONS, CampusMap
@@ -46,6 +52,7 @@ from load_balancer import (
     build_distance_matrix,
     compute_fleet_utilization,
     compute_jit_status,
+    is_order_scheduled_hold,
     solve_min_cost_bipartite_matching,
 )
 from models import (
@@ -56,12 +63,15 @@ from models import (
     CancelOrderRequest,
     CancelReason,
     ConfirmUtrRequest,
+    ForgotPasswordRequest,
+    ProfileUpdateRequest,
     CouponPreviewRequest,
     CreateMenuItemRequest,
     CreateOrderRequest,
     CreatePaymentResponse,
     CreateReviewRequest,
     CreateSupportTicketRequest,
+    LocalSmtpSetupRequest,
     LoginRequest,
     LoginResponse,
     ManualAssignRequest,
@@ -114,8 +124,11 @@ from redis_cache import (
     distributed_lock,
     enforce_rate_limit,
     init_redis,
+    publish_call_signal,
     publish_dispatch_event,
     redis_status,
+    start_call_signal_listener,
+    stop_call_signal_listener,
     verify_redis_connection,
 )
 from search_engine import search_menu_items
@@ -324,8 +337,9 @@ def auto_progress_demo_orders() -> list[dict[str, Any]]:
     for order in list(orders.values()):
         if order["status"] == OrderStatus.PREPARING.value and (order.get("payment_status") == "PAID" or order.get("payment_mode") == "cod") and not order.get("rider_id"):
             if auto_dispatch_enabled and order.get("auto_dispatch_eligible", True):
-                if order.get("is_preorder") and not order.get("ready_for_pickup"):
-                    order["jit_state"] = f"Preorder Hold · {order.get('preorder_slot') or 'Scheduled'}"
+                sched_held, sched_badge = is_order_scheduled_hold(order, now)
+                if sched_held:
+                    order["jit_state"] = sched_badge
                     continue
                 jit = compute_jit_status(order, dispatcher.riders, now=now, campus_map=campus if campus.graph.number_of_nodes() else None)
                 if jit["ready_for_dispatch"]:
@@ -435,6 +449,7 @@ async def broadcast() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global simulator, menu
+    validate_smtp_startup_warning()
     await asyncio.to_thread(init_db)
     init_redis()
     await verify_redis_connection()
@@ -457,10 +472,12 @@ async def lifespan(app: FastAPI):
     if orders:
         simulator.sync_active_orders(orders)
     dispatcher.sync_from_simulator(simulator)
+    await start_call_signal_listener(_deliver_remote_call_signal)
     simulator.start()
     yield
     if simulator:
         await simulator.stop()
+    await stop_call_signal_listener()
     await close_redis()
     await asyncio.to_thread(close_db)
 
@@ -526,6 +543,108 @@ async def auth_otp_status() -> dict[str, Any]:
     return smtp_status()
 
 
+def _is_loopback_client(request: Request) -> bool:
+    host = (request.client.host if request.client else "").strip().lower()
+    return host in ("127.0.0.1", "::1", "localhost", "testclient")
+
+
+@app.post("/api/auth/setup-smtp")
+async def auth_setup_smtp(body: LocalSmtpSetupRequest, request: Request) -> dict[str, Any]:
+    """Localhost-only helper to configure Gmail, Outlook, Brevo, or local Mailpit SMTP cleanly in backend/.env."""
+    if not _is_loopback_client(request):
+        raise HTTPException(403, "SMTP configuration from the UI is restricted to localhost.")
+    import smtplib
+    from email.message import EmailMessage
+    from setup_local import write_env
+
+    if body.mode == "mailpit":
+        def _test_mailpit() -> None:
+            with smtplib.SMTP("127.0.0.1", 1025, timeout=5) as client:
+                client.ehlo()
+        try:
+            await asyncio.to_thread(_test_mailpit)
+        except Exception as exc:
+            raise HTTPException(502, "Local Mailpit catcher is not reachable at 127.0.0.1:1025. Start Docker Mailpit first.") from exc
+        write_env({
+            "SMTP_HOST": "127.0.0.1",
+            "SMTP_PORT": "1025",
+            "SMTP_SECURE": "false",
+            "SMTP_USER": "",
+            "SMTP_PASSWORD": "",
+            "SMTP_FROM": "Campus Connect <no-reply@campusbite.local>",
+            "SMTP_ALLOW_LOCAL_CATCHER": "true",
+        })
+        for k in ("SMTP_HOST", "SMTP_PORT", "SMTP_SECURE", "SMTP_USER", "SMTP_PASSWORD", "SMTP_FROM", "SMTP_ALLOW_LOCAL_CATCHER"):
+            os.environ.pop(k, None)
+        return {"message": "Local Mailpit enabled! View OTP emails at http://localhost:8025", "smtp": smtp_status()}
+
+    host_map = {
+        "gmail": "smtp.gmail.com",
+        "outlook": "smtp.office365.com",
+        "brevo": "smtp-relay.brevo.com",
+    }
+    smtp_host = host_map[body.mode]
+    user = body.smtp_user.strip()
+    secret = body.smtp_password.strip()
+    if body.mode == "gmail":
+        secret = secret.replace(" ", "")
+    sender_addr = body.smtp_from.strip() or user
+    if not user or not secret or not sender_addr:
+        raise HTTPException(422, "Enter SMTP user, app password/key, and sender email address.")
+    formatted_from = sender_addr if "<" in sender_addr else f"Campus Connect <{sender_addr}>"
+
+    def _verify_and_optionally_send() -> None:
+        with smtplib.SMTP(smtp_host, 587, timeout=15) as client:
+            client.ehlo()
+            client.starttls()
+            client.ehlo()
+            client.login(user, secret)
+            if body.test_recipient.strip():
+                msg = EmailMessage()
+                msg["Subject"] = "Campus Connect SMTP Test"
+                msg["From"] = formatted_from
+                msg["To"] = body.test_recipient.strip()
+                msg.set_content("SMTP works! Verification and password-reset codes will arrive here.")
+                client.send_message(msg)
+
+    try:
+        await asyncio.to_thread(_verify_and_optionally_send)
+    except smtplib.SMTPAuthenticationError as exc:
+        raise HTTPException(400, f"{smtp_host} rejected those credentials. For Gmail, use a 16-character App Password.") from exc
+    except Exception as exc:
+        raise HTTPException(502, f"Could not connect to {smtp_host}: {type(exc).__name__}") from exc
+
+    write_env({
+        "SMTP_HOST": smtp_host,
+        "SMTP_PORT": "587",
+        "SMTP_SECURE": "false",
+        "SMTP_USER": user,
+        "SMTP_PASSWORD": secret,
+        "SMTP_FROM": formatted_from,
+        "SMTP_ALLOW_LOCAL_CATCHER": "false",
+    })
+    for k in ("SMTP_HOST", "SMTP_PORT", "SMTP_SECURE", "SMTP_USER", "SMTP_PASSWORD", "SMTP_FROM", "SMTP_ALLOW_LOCAL_CATCHER"):
+        os.environ.pop(k, None)
+    return {"message": f"SMTP saved and verified via {smtp_host}!", "smtp": smtp_status()}
+
+
+async def _login_response(token: str, account: Account) -> LoginResponse:
+    has_pw = (
+        await run_db(account_has_password_by_credential, account.credential)
+        if is_db_enabled()
+        else account_has_password_by_credential(account.credential)
+    )
+    return LoginResponse(
+        token=token,
+        role=account.role,
+        name=account.name,
+        credential=account.credential,
+        canteens=list(account.canteens),
+        rider_id=account.rider_id,
+        has_password=has_pw,
+    )
+
+
 @app.post("/api/auth/request-otp")
 async def auth_request_otp(body: RequestOtpRequest, request: Request) -> dict[str, str]:
     ip = _client_ip(request)
@@ -541,7 +660,7 @@ async def auth_verify_otp_login(body: VerifyEmailOtpRequest, request: Request, r
     await _limit_code_attempts(request, body.email)
     token, account = await verify_email_otp(body.email, body.code)
     _set_session_cookie(response, token)
-    return LoginResponse(token=token, role=account.role, name=account.name, credential=account.credential, canteens=list(account.canteens), rider_id=account.rider_id)
+    return await _login_response(token, account)
 
 
 @app.post("/api/auth/login", response_model=LoginResponse)
@@ -553,7 +672,7 @@ async def auth_login(body: LoginRequest, request: Request, response: Response) -
         raise HTTPException(429, "Too many sign-in attempts for this account. Wait a few minutes and try again.")
     token, account = await login(body.credential, body.password)
     _set_session_cookie(response, token)
-    return LoginResponse(token=token, role=account.role, name=account.name, credential=account.credential, canteens=list(account.canteens), rider_id=account.rider_id)
+    return await _login_response(token, account)
 
 
 async def _limit_code_attempts(request: Request, email: str) -> None:
@@ -565,18 +684,64 @@ async def _limit_code_attempts(request: Request, email: str) -> None:
 
 @app.post("/api/auth/register", response_model=LoginResponse)
 async def auth_register(body: RegisterRequest, request: Request, response: Response) -> LoginResponse:
-    await _limit_code_attempts(request, body.email)
-    token, account = await register_student(body.name, body.email, body.password, body.code)
+    target_email = body.college_email or body.email or ""
+    await _limit_code_attempts(request, target_email)
+    token, account = await register_student(
+        body.name,
+        target_email,
+        body.password,
+        body.code,
+        username=body.username,
+        personal_email=body.personal_email,
+        phone=body.phone,
+    )
     _set_session_cookie(response, token)
-    return LoginResponse(token=token, role=account.role, name=account.name, credential=account.credential, canteens=list(account.canteens), rider_id=account.rider_id)
+    return await _login_response(token, account)
+
+
+@app.post("/api/auth/forgot-password")
+@app.post("/auth/forgot-password")
+async def auth_forgot_password(body: ForgotPasswordRequest, request: Request) -> dict[str, str]:
+    ip = _client_ip(request)
+    if not await enforce_rate_limit(f"forgot-ip:{ip}", 20, 900):
+        raise HTTPException(429, "Too many reset requests from this network. Wait 15 minutes.")
+    if not await enforce_rate_limit(f"forgot-id:{body.identifier.strip().lower()}", 6, 900):
+        raise HTTPException(429, "Too many reset requests for this account. Wait 15 minutes.")
+    return await forgot_password_otp(body.identifier, body.target)
 
 
 @app.post("/api/auth/reset-password", response_model=LoginResponse)
 async def auth_reset_password(body: ResetPasswordRequest, request: Request, response: Response) -> LoginResponse:
-    await _limit_code_attempts(request, body.email)
-    token, account = await reset_password(body.email, body.code, body.password)
+    key = (body.identifier or body.email or "").strip()
+    await _limit_code_attempts(request, key)
+    token, account = await reset_password_by_identifier(key, body.code, body.password)
     _set_session_cookie(response, token)
-    return LoginResponse(token=token, role=account.role, name=account.name, credential=account.credential, canteens=list(account.canteens), rider_id=account.rider_id)
+    return await _login_response(token, account)
+
+
+@app.post("/auth/reset-password")
+async def auth_reset_password_redirect_flow(body: ResetPasswordRequest, request: Request, response: Response) -> dict[str, str]:
+    key = (body.identifier or body.email or "").strip()
+    await _limit_code_attempts(request, key)
+    await reset_password_by_identifier(key, body.code, body.password)
+    _clear_session_cookie(response)
+    return {"message": "Password reset successfully. Please sign in with your new password."}
+
+
+@app.get("/api/auth/profile")
+async def auth_get_profile(account: Account = Depends(current_account)) -> dict[str, Any]:
+    return await get_user_profile(account.credential)
+
+
+@app.patch("/api/auth/profile")
+async def auth_update_profile(body: ProfileUpdateRequest, account: Account = Depends(current_account)) -> dict[str, Any]:
+    return await update_user_profile(
+        account.credential,
+        body.username,
+        body.college_email,
+        body.personal_email,
+        body.phone,
+    )
 
 
 @app.post("/api/auth/logout")
@@ -635,7 +800,12 @@ async def admin_scale_users(
 
 @app.get("/api/auth/me")
 async def auth_me(account: Account = Depends(current_account)) -> dict[str, Any]:
-    return {"credential": account.credential, "role": account.role, "name": account.name, "canteens": list(account.canteens), "rider_id": account.rider_id}
+    has_pw = (
+        await run_db(account_has_password_by_credential, account.credential)
+        if is_db_enabled()
+        else account_has_password_by_credential(account.credential)
+    )
+    return {"credential": account.credential, "role": account.role, "name": account.name, "canteens": list(account.canteens), "rider_id": account.rider_id, "has_password": has_pw}
 
 
 def _assert_canteen_access(account: Account, canteen_name: str) -> None:
@@ -1465,12 +1635,13 @@ def _dispatch_paid_order(order: dict[str, Any], *, fast_demo: bool = False) -> N
     order["jit_hold_min"] = jit["jit_hold_min"]
     order["estimated_delivery_min"] = jit["estimated_delivery_min"]
 
-    if order.get("is_preorder") and not order.get("ready_for_pickup"):
-        order["jit_state"] = f"Preorder Hold · {order.get('preorder_slot') or 'Scheduled'}"
+    sched_held, sched_badge = is_order_scheduled_hold(order, now_ts)
+    if sched_held:
+        order["jit_state"] = sched_badge
         order.update(status=OrderStatus.PREPARING.value)
         dispatcher.emit_event(
             "JITHold",
-            f"Preorder #{order['id']} scheduled for {order.get('preorder_slot')} — held until canteen marks Ready",
+            f"Order #{order['id']} held for scheduled slot ({sched_badge}) until window or canteen marks Ready",
             order_id=order["id"],
         )
         return
@@ -1961,6 +2132,50 @@ async def rider_accept(order_id: str, account: Account = Depends(require_role(Ro
     return order_view(order, account)
 
 
+@app.post("/api/orders/{order_id}/rider-arrived-canteen")
+async def rider_arrived_canteen(order_id: str, account: Account = Depends(require_role(Role.RIDER, Role.ADMIN))) -> dict[str, Any]:
+    order = await allowed_order(order_id, account, (Role.RIDER, Role.ADMIN))
+    if order["status"] in (
+        OrderStatus.RIDER_AT_CANTEEN.value,
+        OrderStatus.FOOD_RECEIVED.value,
+        OrderStatus.OUT_FOR_DELIVERY.value,
+        OrderStatus.ARRIVED_AT_HOSTEL.value,
+        OrderStatus.DELIVERED.value,
+    ):
+        return order_view(order, account)
+    if order["status"] != OrderStatus.PREPARING_AWAITING_RIDER.value:
+        raise HTTPException(409, "Order is not awaiting rider pickup at the canteen")
+    if not order.get("rider_accepted"):
+        raise HTTPException(409, "Accept the delivery request before marking arrival at the canteen")
+    if simulator and order.get("rider_id") and hasattr(simulator, "snap_rider_to_canteen"):
+        simulator.snap_rider_to_canteen(order["rider_id"], order["canteen"])
+    order.update(status=OrderStatus.RIDER_AT_CANTEEN.value, rider_status="AT_CANTEEN", updated_at=now_iso())
+    await persist_order(order)
+    await broadcast()
+    return order_view(order, account)
+
+
+@app.post("/api/orders/{order_id}/rider-arrived-destination")
+async def rider_arrived_destination(order_id: str, account: Account = Depends(require_role(Role.RIDER, Role.ADMIN))) -> dict[str, Any]:
+    order = await allowed_order(order_id, account, (Role.RIDER, Role.ADMIN))
+    if order["status"] in (OrderStatus.ARRIVED_AT_HOSTEL.value, OrderStatus.DELIVERED.value):
+        return order_view(order, account)
+    if order["status"] not in (OrderStatus.OUT_FOR_DELIVERY.value, OrderStatus.FOOD_RECEIVED.value):
+        raise HTTPException(409, "Food must be picked up before marking arrival at the destination")
+    if simulator and order.get("rider_id") and hasattr(simulator, "snap_rider_to_destination"):
+        simulator.snap_rider_to_destination(order["rider_id"], order["canteen"], order["destination"])
+    order.update(
+        status=OrderStatus.ARRIVED_AT_HOSTEL.value,
+        rider_status="ARRIVED_AT_HOSTEL",
+        remaining_meters=0,
+        travel_eta_sec=0,
+        updated_at=now_iso(),
+    )
+    await persist_order(order)
+    await broadcast()
+    return order_view(order, account)
+
+
 @app.post("/api/orders/{order_id}/handover")
 async def handover_order(order_id: str, account: Account = Depends(require_role(Role.CANTEEN, Role.ADMIN))) -> dict[str, Any]:
     order = await allowed_order(order_id, account, (Role.CANTEEN, Role.ADMIN), canteen_action=True)
@@ -2403,7 +2618,7 @@ async def simulate_rider_drop(
 
 @app.post("/api/dispatch/simulate-burst")
 async def dispatch_simulate_burst(_: Account = Depends(require_role(Role.ADMIN))) -> dict[str, Any]:
-    """Spawn 3 simultaneous paid+ready orders (including 2 batch-compatible orders) across seeded students."""
+    """Spawn 3 simultaneous paid+ready orders (including 2 batch-compatible orders) across real seeded students."""
     burst_specs = [
         ("CB.SC.U4AIE2410001", "MBA Canteen", "Ganga Gate", 3),
         ("CB.SC.U4CSE2410002", "MBA Canteen", "Yagnavalkya Gate", 9),
@@ -2412,23 +2627,42 @@ async def dispatch_simulate_burst(_: Account = Depends(require_role(Role.ADMIN))
     catalog = {item["id"]: item for item in menu}
     created_ids: list[str] = []
     now_ts = time.time()
-    candidate_students = [
-        row["credential"]
-        for row in _MEM_USERS.values()
-        if row["role"] == "STUDENT" and row["credential"] != "CB.SC.U4AIE24220"
-    ]
-    for idx, (student_cred, canteen_name, dest, item_id) in enumerate(burst_specs):
-        # Skip if that seeded student already has an active order.
-        if any(o["student"] == student_cred and o["status"] not in (OrderStatus.DELIVERED.value, OrderStatus.CANCELLED.value) for o in orders.values()):
+    today_str = ist_today_date().isoformat()
+    if is_db_enabled():
+        def _db_students() -> list[str]:
+            with get_conn() as conn:
+                rows = conn.execute(
+                    "SELECT credential FROM users WHERE role = 'STUDENT' AND credential != 'CB.SC.U4AIE24220' ORDER BY credential LIMIT 80"
+                ).fetchall()
+                return [str(r["credential"]) for r in rows]
+        candidate_students = await run_db(_db_students)
+    else:
+        candidate_students = [
+            row["credential"]
+            for row in _MEM_USERS.values()
+            if row["role"] == "STUDENT" and row["credential"] != "CB.SC.U4AIE24220"
+        ]
+    candidate_set = set(candidate_students)
+    used_in_burst: set[str] = set()
+    for idx, (preferred_cred, canteen_name, dest, item_id) in enumerate(burst_specs):
+        student_cred = preferred_cred
+        busy = any(o["student"] == student_cred and o["status"] not in (OrderStatus.DELIVERED.value, OrderStatus.CANCELLED.value) for o in orders.values())
+        if student_cred not in candidate_set or busy or student_cred in used_in_burst:
             fallback = next(
                 (
                     cred for cred in candidate_students
-                    if not any(o["student"] == cred and o["status"] not in (OrderStatus.DELIVERED.value, OrderStatus.CANCELLED.value) for o in orders.values())
+                    if cred not in used_in_burst
+                    and not any(o["student"] == cred and o["status"] not in (OrderStatus.DELIVERED.value, OrderStatus.CANCELLED.value) for o in orders.values())
                 ),
-                f"CB.SC.U4BURST{secrets.token_hex(2).upper()}",
+                None,
             )
+            if not fallback:
+                raise HTTPException(409, "No idle seeded student accounts available for peak burst simulation.")
             student_cred = fallback
+        used_in_burst.add(student_cred)
         item = catalog[item_id]
+        subtotal = int(item["price"])
+        bill = calculate_order_bill(subtotal, canteen=canteen_name)
         oid = str(uuid4())[:8].upper()
         ts = now_iso()
         order = {
@@ -2436,8 +2670,25 @@ async def dispatch_simulate_burst(_: Account = Depends(require_role(Role.ADMIN))
             "student": student_cred,
             "canteen": canteen_name,
             "destination": dest,
-            "items": [{"item_id": item["id"], "name": item["name"], "quantity": 1, "unit_price": item["price"], "vegetarian": item["vegetarian"]}],
-            "total": item["price"] + 25,
+            "items": [{"item_id": item["id"], "name": item["name"], "quantity": 1, "unit_price": subtotal, "vegetarian": item["vegetarian"], "variant_label": None, "addons": []}],
+            "subtotal": subtotal,
+            "is_preorder": False,
+            "preorder_slot": None,
+            "total": bill["grand_total"],
+            "grand_total": bill["grand_total"],
+            "packaging_fee": bill["packaging_fee"],
+            "gst_amount": bill["gst_amount"],
+            "delivery_fee": bill["delivery_fee"],
+            "discount_amount": bill["discount_amount"],
+            "rider_tip": bill["rider_tip"],
+            "wallet_used": 0,
+            "coupon_code": None,
+            "cooking_instructions": None,
+            "delivery_instructions": None,
+            "no_contact_delivery": False,
+            "payment_channel": "upi",
+            "refund_status": "NONE",
+            "refund_amount": 0,
             "status": OrderStatus.PREPARING.value,
             "cancel_reason": None,
             "payment_status": "PAID",
@@ -2476,6 +2727,9 @@ async def dispatch_simulate_burst(_: Account = Depends(require_role(Role.ADMIN))
             "remaining_meters": 0,
             "pickup_remaining_meters": 0,
             "road_distance_m": 0,
+            "delivered_at": None,
+            "scheduled_date": today_str,
+            "scheduled_for": None,
             "created_at": ts,
             "updated_at": ts,
         }
@@ -2499,6 +2753,21 @@ async def _send_call_signal(socket: WebSocket, message: dict[str, Any]) -> bool:
     except Exception:
         connections.pop(socket, None)
         return False
+
+
+async def _deliver_remote_call_signal(envelope: dict[str, Any]) -> None:
+    target_role = envelope.get("target_role")
+    target_key = envelope.get("target_key")
+    signal = envelope.get("signal")
+    if not isinstance(signal, dict):
+        return
+    for socket, other in tuple(connections.items()):
+        if target_role == "RIDER" and other.role == Role.RIDER and other.rider_id == target_key:
+            await _send_call_signal(socket, signal)
+        elif target_role == "STUDENT" and other.role == Role.STUDENT and other.credential == target_key:
+            await _send_call_signal(socket, signal)
+        elif target_role == "HANDLED" and other.credential == target_key:
+            await _send_call_signal(socket, signal)
 
 
 async def relay_call_signal(websocket: WebSocket, account: Account, message: dict[str, Any]) -> None:
@@ -2544,16 +2813,23 @@ async def relay_call_signal(websocket: WebSocket, account: Account, message: dic
         "from_name": account.name.split(" (")[0],
         "payload": payload,
     }
+    target_role = "RIDER" if account.role == Role.STUDENT else "STUDENT"
+    target_key = order["rider_id"] if account.role == Role.STUDENT else order["student"]
     peers = [socket for socket, other in tuple(connections.items()) if is_peer(other)]
     delivered = [await _send_call_signal(socket, signal) for socket in peers]
-    if action == "invite" and not any(delivered):
-        who = "Your rider" if account.role == Role.STUDENT else "The student"
-        await refuse(f"{who} is not online right now. Send a chat message instead.")
+    if not any(delivered):
+        # Also publish over Redis pub/sub so peers connected to another Uvicorn worker receive the call.
+        await publish_call_signal({"target_role": target_role, "target_key": target_key, "signal": signal})
+        if action == "invite" and not redis_status()["connected"]:
+            who = "Your rider" if account.role == Role.STUDENT else "The student"
+            await refuse(f"{who} is not online right now. Send a chat message instead.")
     if action in ("accept", "reject"):
-        # Stop the ringing in this person's other open tabs.
+        # Stop the ringing in this person's other open tabs (local + other workers via Redis).
+        handled_sig = {**reply, "action": "handled"}
         for socket, other in tuple(connections.items()):
             if socket is not websocket and other.credential == account.credential:
-                await _send_call_signal(socket, {**reply, "action": "handled"})
+                await _send_call_signal(socket, handled_sig)
+        await publish_call_signal({"target_role": "HANDLED", "target_key": account.credential, "signal": handled_sig})
 
 
 @app.get("/api/calls/ice-servers")
@@ -2629,8 +2905,10 @@ async def live(websocket: WebSocket) -> None:
             if not order or order.get("rider_id") != account.rider_id:
                 log.warning("Ignoring rider location for an unassigned order from %s", account.credential)
                 continue
-            if order["status"] != OrderStatus.OUT_FOR_DELIVERY.value or not isinstance(simulator, GpsSimulator):
+            if order["status"] != OrderStatus.OUT_FOR_DELIVERY.value and not (order["status"] == OrderStatus.PREPARING_AWAITING_RIDER.value and order.get("rider_accepted")):
                 log.info("Ignoring rider location outside an active delivery for order %s", order_id)
+                continue
+            if not isinstance(simulator, GpsSimulator):
                 continue
             source = message.get("source", "gps")
             if source not in ("gps", "simulation"):

@@ -166,9 +166,43 @@ class GpsSimulator:
         rider["location_source"] = "simulator"
         rider["external_location_until"] = 0.0
 
+    def snap_rider_to_canteen(self, rider_id: str, canteen: str) -> None:
+        rider = self.riders.get(rider_id)
+        if not rider:
+            return
+        node_id = self.campus.landmark_nodes.get(canteen)
+        if node_id is not None and node_id in self.campus.graph.nodes:
+            node = self.campus.graph.nodes[node_id]
+            pos = [float(node["x"]), float(node["y"])]
+        elif rider.get("route"):
+            pos = list(rider["route"][-1])
+        else:
+            pos = list(rider["position"])
+        rider["position"] = pos
+        rider["route"] = [pos, pos]
+        rider["route_index"] = 1
+        rider["progress_m"] = 0.0
+        rider["speed_kmh"] = 0.0
+        rider["status"] = "AT_CANTEEN"
+        rider["external_location_until"] = 0.0
+
+    def snap_rider_to_destination(self, rider_id: str, canteen: str, destination: str) -> None:
+        rider = self.riders.get(rider_id)
+        if not rider:
+            return
+        route = self.path(canteen, destination)
+        rider["route"] = route
+        rider["route_index"] = max(0, len(route) - 1)
+        rider["progress_m"] = 0.0
+        if route:
+            rider["position"] = list(route[-1])
+        rider["speed_kmh"] = 0.0
+        rider["status"] = "ARRIVED_AT_HOSTEL"
+        rider["external_location_until"] = 0.0
+
     def update_external_location(self, rider_id: str, order_id: str, position: list[float], source: str = "gps") -> list[float]:
         rider = self.riders.get(rider_id)
-        if not rider or rider.get("order_id") != order_id or rider["status"] != "OUT_FOR_DELIVERY":
+        if not rider or rider.get("order_id") != order_id or rider["status"] not in ("OUT_FOR_DELIVERY", "HEADING_TO_CANTEEN"):
             raise ValueError("Rider does not have this active delivery route")
         route = rider["route"]
         snapped, index, fraction = self.campus.snap_to_route(route, position)
@@ -192,7 +226,17 @@ class GpsSimulator:
         rider["bearing"] = _bearing(route[index], route[index + 1])
         rider["location_source"] = source
         rider["external_location_until"] = now_mono + 12.0
-        return snapped
+        if (index >= len(route) - 2 and fraction >= 0.96) or self.remaining_meters(rider_id) <= 18.0:
+            rider["position"] = list(route[-1])
+            rider["route_index"] = len(route) - 1
+            rider["progress_m"] = 0.0
+            rider["speed_kmh"] = 0.0
+            rider["external_location_until"] = 0.0
+            if rider["status"] == "OUT_FOR_DELIVERY":
+                rider["status"] = "ARRIVED_AT_HOSTEL"
+            elif rider["status"] == "HEADING_TO_CANTEEN":
+                rider["status"] = "AT_CANTEEN"
+        return rider["position"]
 
     def remaining_meters(self, rider_id: str) -> float:
         rider = self.riders[rider_id]

@@ -47,6 +47,7 @@ import type {
   SubmitUtrPayload,
   VerifyPaymentPayload,
 } from '../types';
+import AccountProfileCard from './AccountProfileCard';
 import CartDrawer, { CartPanel, type PaymentChannelChoice } from './CartDrawer';
 import CampusCalendarWidget from './CampusCalendarWidget';
 import DishCustomizeModal from './DishCustomizeModal';
@@ -60,6 +61,7 @@ import { describeOrderTelemetry, VegBadge } from './SwiggyBrand';
 import SwiggyFiltersModal, { type SortOption, type SwiggyFilterState } from './SwiggyFiltersModal';
 import ToastStack, { type ToastItem } from './ToastStack';
 import UpiPaymentModal from './UpiPaymentModal';
+import { useVoiceCall } from './VoiceCall';
 
 interface Props {
   session: Session;
@@ -148,6 +150,7 @@ export default function StudentDashboard({ session, orders, campus, live, navSig
   const [menuJumpOpen, setMenuJumpOpen] = useState(false);
 
   const [filtersModalOpen, setFiltersModalOpen] = useState(false);
+  const { startCall, inCall } = useVoiceCall();
   const [menu, setMenu] = useState<MenuItem[]>([]);
   const [menuLoading, setMenuLoading] = useState(true);
   const [recommendations, setRecommendations] = useState<RecommendationItem[]>([]);
@@ -968,6 +971,7 @@ export default function StudentDashboard({ session, orders, campus, live, navSig
                 <span className="inline-flex items-center gap-1.5 rounded-full bg-white/20 px-3 py-1 text-[11px] font-extrabold text-white">
                   Daily Quota: {profile?.orders_today_count ?? 0}/{profile?.daily_order_limit ?? 2} orders today
                 </span>
+                <AccountProfileCard token={session.token} />
                 {activeOrders.length > 0 && (
                   <button
                     type="button"
@@ -1199,8 +1203,8 @@ export default function StudentDashboard({ session, orders, campus, live, navSig
           </section>
         )}
 
-        {/* Next-order model: unlocks on the second delivered order */}
-        {nextOrder && nextOrder.orders_seen > 0 && (
+        {/* Next-order model: teaser from 0 orders, unlocks on the second delivered order */}
+        {nextOrder && (
           nextOrder.ready ? nextOrder.items.length > 0 && (
             <section aria-labelledby="next-order-title" className="mt-7 rounded-2xl border border-orange-200 bg-orange-50/60 p-4 sm:p-5">
               <h2 id="next-order-title" className="font-display text-xl font-extrabold tracking-tight text-swiggy-ink">Your likely next order</h2>
@@ -1800,9 +1804,21 @@ export default function StudentDashboard({ session, orders, campus, live, navSig
               </p>
             </div>
             {activeOrder && (
-              <button type="button" onClick={() => setTrackerId(activeOrder.id)} className="rounded-xl bg-swiggy-orange px-4 py-2.5 text-xs font-extrabold text-white shadow-sm hover:bg-[#e64800]">
-                Open Full Order Tracker
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                {activeOrder.rider_id && (
+                  <button
+                    type="button"
+                    disabled={inCall}
+                    onClick={() => startCall(activeOrder.id, activeOrder.rider_name ?? activeOrder.rider_id ?? 'Rider')}
+                    className="rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs font-extrabold text-swiggy-ink hover:border-swiggy-orange disabled:opacity-50"
+                  >
+                    📞 Call Rider
+                  </button>
+                )}
+                <button type="button" onClick={() => setTrackerId(activeOrder.id)} className="rounded-xl bg-swiggy-orange px-4 py-2.5 text-xs font-extrabold text-white shadow-sm hover:bg-[#e64800]">
+                  Open Full Order Tracker
+                </button>
+              </div>
             )}
           </div>
           <LazyCampus3DMap

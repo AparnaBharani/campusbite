@@ -1,24 +1,20 @@
 services:
-  app:
-    image: ${CAMPUSBITE_IMAGE:-campusbite2-app:local}
+  backend:
+    image: ${CAMPUSBITE_IMAGE:-campusbite2-backend:local}
     build: .
     environment:
-      NODE_ENV: development
-      PORT: 3000
-      DATABASE_URL: postgres://campus:local-dev-only@db:5432/campus_bite
+      DATABASE_URL: postgres://campus:local-dev-only@db:5432/campus_connect
       REDIS_URL: redis://cache:6379
       SMTP_HOST: mailpit
       SMTP_PORT: 1025
-      SMTP_FROM: CampusBite <no-reply@campusbite.local>
-      APP_ORIGIN: http://localhost:3000
-      ALLOWED_STUDENT_DOMAINS: ${ALLOWED_STUDENT_DOMAINS:-cb.students.amrita.edu}
-      SESSION_SECRET: local-development-only-change-before-deploying
-      ROLE_EMAILS: ${ROLE_EMAILS:-}
-      MODEL_CACHE_DIR: /home/node/.cache/campusbite/transformers
-    volumes:
-      - model_cache_data:/home/node/.cache/campusbite
+      SMTP_FROM: Campus Connect <no-reply@campusbite.local>
+      SMTP_STARTTLS: "false"
+      ALLOWED_STUDENT_DOMAINS: ${ALLOWED_STUDENT_DOMAINS:-cb.students.amrita.edu,cb.amrita.edu,am.students.amrita.edu,bl.students.amrita.edu,ch.students.amrita.edu,kh.students.amrita.edu,students.amrita.edu}
+      SESSION_SECRET: ${SESSION_SECRET:-local-development-only-change-before-deploying}
+      DEMO_STUDENT_PASSWORD: ${DEMO_STUDENT_PASSWORD:-Campus@2026}
+      CORS_ORIGINS: http://localhost:5173,http://127.0.0.1:5173
     ports:
-      - "3000:3000"
+      - "8000:8000"
     depends_on:
       db:
         condition: service_healthy
@@ -28,16 +24,33 @@ services:
         condition: service_started
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/health"]
       interval: 20s
       timeout: 5s
       retries: 5
       start_period: 15s
 
+  frontend:
+    image: node:22-alpine
+    working_dir: /workspace/frontend
+    command: sh -c "npm install --no-audit --no-fund && npm run dev -- --host 0.0.0.0"
+    environment:
+      VITE_API_PROXY_TARGET: http://backend:8000
+      VITE_WS_PROXY_TARGET: ws://backend:8000
+    volumes:
+      - .:/workspace
+      - frontend_node_modules:/workspace/frontend/node_modules
+    ports:
+      - "5173:5173"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
   db:
     image: postgres:17-alpine
     environment:
-      POSTGRES_DB: campus_bite
+      POSTGRES_DB: campus_connect
       POSTGRES_USER: campus
       POSTGRES_PASSWORD: local-dev-only
     volumes:
@@ -45,7 +58,7 @@ services:
     ports:
       - "5433:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U campus -d campus_bite"]
+      test: ["CMD-SHELL", "pg_isready -U campus -d campus_connect"]
       interval: 5s
       timeout: 3s
       retries: 12
@@ -75,4 +88,4 @@ services:
 volumes:
   postgres_data:
   redis_data:
-  model_cache_data:
+  frontend_node_modules:

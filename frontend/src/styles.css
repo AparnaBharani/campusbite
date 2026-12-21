@@ -52,4 +52,7 @@ button { cursor: pointer; }
 .scooty-marker-moving .scooty-wheel-back,
 .scooty-marker-moving .scooty-wheel-front { animation: scooty-wheel-spin 0.42s linear infinite; }
 .maplibregl-ctrl-attrib { font-size: 9px !important; }
+:focus-visible { outline: 2px solid #b83700; outline-offset: 2px; }
+header nav :focus-visible, .login-hero-surface :focus-visible { outline: 3px solid #ffffff; outline-offset: 2px; }
+.login-hero-surface .bg-white :focus-visible { outline: 2px solid #b83700; outline-offset: 2px; }
 @media (max-width: 640px) { .map-shell { min-height: 300px; height: 48vh; border-radius: 14px; } }

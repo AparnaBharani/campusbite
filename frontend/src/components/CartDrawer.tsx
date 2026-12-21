@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo } from 'react';
 import type { BillPreview, CartLine, Coupon, FleetUtilization, ProfileSummary, RouteEtaResponse } from '../types';
 import { groupDestinations } from './LocationModal';
 import { VegBadge } from './SwiggyBrand';
@@ -209,9 +209,9 @@ export function CartPanel(props: CartPanelProps) {
               </div>
               <div className="flex shrink-0 items-center gap-2">
                 <div className="flex items-center rounded-lg border border-emerald-200 bg-white px-1.5 py-0.5 text-[11px] font-extrabold text-swiggy-green">
-                  <button type="button" onClick={() => onUpdateLineQty(line.key, -1)} className="px-1">−</button>
+                  <button type="button" aria-label={`Decrease quantity of ${line.item.name}`} onClick={() => onUpdateLineQty(line.key, -1)} className="px-1">−</button>
                   <span className="px-1">{line.quantity}</span>
-                  <button type="button" onClick={() => onUpdateLineQty(line.key, 1)} className="px-1">+</button>
+                  <button type="button" aria-label={`Increase quantity of ${line.item.name}`} onClick={() => onUpdateLineQty(line.key, 1)} className="px-1">+</button>
                 </div>
                 <span className="w-11 text-right font-extrabold text-swiggy-ink">₹{line.unit_price * line.quantity}</span>
               </div>
@@ -226,6 +226,7 @@ export function CartPanel(props: CartPanelProps) {
           <div className="text-[10px] font-extrabold uppercase tracking-wider text-swiggy-slate">Apply Coupon</div>
           <div className="flex gap-1.5">
             <input
+              aria-label="Coupon code"
               value={couponInput}
               onChange={(e) => onChangeCouponInput(e.target.value.toUpperCase())}
               placeholder="WELCOME50 / CAMPUSFREE"
@@ -277,6 +278,7 @@ export function CartPanel(props: CartPanelProps) {
       {lines.length > 0 && (
         <div className="space-y-2.5 border-t border-slate-100 pt-3">
           <input
+            aria-label="Cooking instructions"
             value={cookingInstructions}
             onChange={(e) => onChangeCookingInstructions(e.target.value)}
             placeholder="Any restaurant request? (e.g. less spicy, no onions)"
@@ -521,6 +523,7 @@ export function CartPanel(props: CartPanelProps) {
                 </div>
                 {selectedUpiOption === 'UPI ID' && (
                   <input
+                    aria-label="Custom UPI ID"
                     value={customUpiId}
                     onChange={(e) => onChangeCustomUpiId(e.target.value)}
                     placeholder="yourname@okicici / @ybl"
@@ -559,6 +562,12 @@ interface DrawerProps extends CartPanelProps {
 }
 
 export default function CartDrawer({ open, onClose, ...panelProps }: DrawerProps) {
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
   if (!open) return null;
   return (
     <div

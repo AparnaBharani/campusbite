@@ -1,12 +1,16 @@
-FROM node:22-slim
+FROM python:3.12-slim
 WORKDIR /app
-COPY package*.json ./
-RUN npm ci --omit=dev
-COPY server ./server
-COPY public ./public
-COPY migrations ./migrations
-RUN mkdir -p /home/node/.cache/campusbite && chown -R node:node /home/node/.cache/campusbite
-ENV NODE_ENV=production
-USER node
-EXPOSE 3000
-CMD ["npm", "start"]
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY backend/requirements.txt ./backend/requirements.txt
+RUN pip install --no-cache-dir -r backend/requirements.txt
+
+COPY backend ./backend
+COPY frontend/public/amrita_campus.geojson ./frontend/public/amrita_campus.geojson
+
+ENV PYTHONUNBUFFERED=1
+EXPOSE 8000
+CMD ["python", "-m", "uvicorn", "main:app", "--app-dir", "backend", "--host", "0.0.0.0", "--port", "8000"]

@@ -2,7 +2,7 @@ export type Role = 'STUDENT' | 'CANTEEN' | 'RIDER' | 'ADMIN';
 export type OrderStatus = 'PLACED' | 'CANCELLED' | 'AVAILABLE_PENDING_PAYMENT' | 'PREPARING_AWAITING_RIDER' | 'PREPARING' | 'RIDER_AT_CANTEEN' | 'FOOD_RECEIVED' | 'OUT_FOR_DELIVERY' | 'ARRIVED_AT_HOSTEL' | 'DELIVERED';
 export type CancelReason = 'Food Over' | 'Bad Weather - Cannot Deliver' | 'Delivery Partner Unavailable';
 
-export interface Session { token: string; role: Role; name: string; credential: string; canteens: string[]; rider_id: string | null }
+export interface Session { token: string; role: Role; name: string; credential: string; canteens: string[]; rider_id: string | null; has_password?: boolean }
 export interface DishVariant { label: string; price_delta: number }
 export interface DishAddon { name: string; price: number }
 export interface MenuItem {
@@ -191,7 +191,18 @@ export interface Rider {
 }
 export interface LiveRoute { order_id: string; rider_id: string; coordinates: [number, number][] }
 export interface LiveSnapshot { type: 'live'; timestamp: number; riders: Rider[]; routes: LiveRoute[]; orders: Order[]; menu?: MenuItem[] }
-export interface SmtpStatus { configured: boolean; host: string | null; port: number | null; from_address: string | null; is_local_catcher: boolean; allow_local_catcher: boolean; allowed_student_domains: string[]; enforce_staff_passwords?: boolean }
+export interface SmtpStatus {
+  configured: boolean;
+  host: string | null;
+  port: number | null;
+  from_address: string | null;
+  is_local_catcher: boolean;
+  allow_local_catcher: boolean;
+  has_placeholder?: boolean;
+  demo_student_enabled?: boolean;
+  allowed_student_domains: string[];
+  enforce_staff_passwords?: boolean;
+}
 export interface CampusLocations {
   canteens: string[]; destinations: string[];
   canteen_coords?: Record<string, [number, number]>;
@@ -284,6 +295,17 @@ export interface CalendarResponse {
   counts_by_date: Record<string, CalendarDayBucket>;
   orders: Order[];
 }
+export type OtpDeliveryTarget = 'college' | 'personal' | 'both';
+export interface UserAuthProfile {
+  credential: string;
+  username: string;
+  name: string;
+  role: Role;
+  college_email: string | null;
+  personal_email: string | null;
+  phone: string | null;
+}
+
 export interface OrderReview {
   order_id: string; student: string; canteen: string; rider_id: string | null;
   food_rating: number; rider_rating: number; tags: string[]; comment: string; created_at: string;

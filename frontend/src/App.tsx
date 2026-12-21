@@ -1,13 +1,14 @@
-import { useCallback, useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import { api, getAmritaCampusMap, getOrders, logoutApi, useLive } from './api';
 import type { CampusGeoJSON, Order, Role, Session } from './types';
 import LoginGate, { type PortalKey } from './components/LoginGate';
-import StudentDashboard from './components/StudentDashboard';
-import CanteenDashboard from './components/CanteenDashboard';
-import RiderDashboard from './components/RiderDashboard';
-import AdminDashboard from './components/AdminDashboard';
 import { SwiggyPinLogo } from './components/SwiggyBrand';
 import VoiceCallProvider from './components/VoiceCall';
+
+const StudentDashboard = lazy(() => import('./components/StudentDashboard'));
+const CanteenDashboard = lazy(() => import('./components/CanteenDashboard'));
+const RiderDashboard = lazy(() => import('./components/RiderDashboard'));
+const AdminDashboard = lazy(() => import('./components/AdminDashboard'));
 
 const SESSION_KEY = 'campus-connect-session-v1';
 function readSession(): Session | null {
@@ -29,13 +30,14 @@ const portalLoginPath: Record<PortalKey, string> = {
   admin: '/login/admin',
 };
 
-function parseRoute(pathname: string): { portal: PortalKey; dashboardRole: Role | null } {
+function parseRoute(pathname: string): { portal: PortalKey; dashboardRole: Role | null; resetMode: boolean } {
   const clean = pathname.replace(/\/+$/, '') || '/';
-  if (clean === '/canteen' || clean === '/login/canteen') return { portal: 'canteen', dashboardRole: clean === '/canteen' ? 'CANTEEN' : null };
-  if (clean === '/rider' || clean === '/login/rider') return { portal: 'rider', dashboardRole: clean === '/rider' ? 'RIDER' : null };
-  if (clean === '/admin' || clean === '/login/admin') return { portal: 'admin', dashboardRole: clean === '/admin' ? 'ADMIN' : null };
-  if (clean === '/student') return { portal: 'student', dashboardRole: 'STUDENT' };
-  return { portal: 'student', dashboardRole: null };
+  if (clean === '/reset-password') return { portal: 'student', dashboardRole: null, resetMode: true };
+  if (clean === '/canteen' || clean === '/login/canteen') return { portal: 'canteen', dashboardRole: clean === '/canteen' ? 'CANTEEN' : null, resetMode: false };
+  if (clean === '/rider' || clean === '/login/rider') return { portal: 'rider', dashboardRole: clean === '/rider' ? 'RIDER' : null, resetMode: false };
+  if (clean === '/admin' || clean === '/login/admin') return { portal: 'admin', dashboardRole: clean === '/admin' ? 'ADMIN' : null, resetMode: false };
+  if (clean === '/student') return { portal: 'student', dashboardRole: 'STUDENT', resetMode: false };
+  return { portal: 'student', dashboardRole: null, resetMode: false };
 }
 
 export default function App() {
@@ -151,6 +153,8 @@ export default function App() {
       <>
         <LoginGate
           portal={routeInfo.portal}
+          initialMode={routeInfo.resetMode ? 'reset' : undefined}
+          onNavigate={navigate}
           onSelectPortal={(portal) => navigate(portalLoginPath[portal])}
           onLogin={saveSession}
         />
@@ -170,6 +174,12 @@ export default function App() {
     <VoiceCallProvider token={session.token} sendSignal={sendCallSignal} signalHandlerRef={callSignalRef}>
     <div className="flex min-h-screen flex-col bg-white">
       {/* Swiggy-inspired Sticky White Top Navbar */}
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-[90] focus:rounded-xl focus:bg-swiggy-ink focus:px-4 focus:py-2 focus:text-xs focus:font-extrabold focus:text-white focus:shadow-lg"
+      >
+        Skip to main content
+      </a>
       <header className="sticky top-0 z-30 border-b border-slate-100 bg-white shadow-nav">
         <div className="mx-auto flex h-20 max-w-[1280px] items-center justify-between gap-4 px-4 sm:px-6">
           <div className="flex items-center gap-4 sm:gap-7">
@@ -289,7 +299,7 @@ export default function App() {
         </div>
       </header>
 
-      <main className="flex-1 bg-[#f8f8fb]">
+      <main id="main-content" className="flex-1 bg-[#f8f8fb]">
         {wrongPortal ? (
           <div className="mx-auto max-w-xl px-4 py-16 text-center">
             <div className="rounded-3xl border border-orange-200 bg-white p-8 shadow-card">
@@ -318,7 +328,7 @@ export default function App() {
             </div>
           </div>
         ) : (
-          <>
+          <Suspense fallback={<div className="mx-auto max-w-[1280px] px-4 py-12 text-center text-sm font-bold text-swiggy-slate">Loading portal workspace…</div>}>
             {session.role === 'STUDENT' && (
               <StudentDashboard
                 session={session}
@@ -333,7 +343,7 @@ export default function App() {
             {session.role === 'CANTEEN' && <CanteenDashboard session={session} orders={orders} live={snapshot} onRefresh={refreshOrders} />}
             {session.role === 'RIDER' && <RiderDashboard session={session} orders={orders} campus={campus} live={snapshot} liveError={liveError} sendLocation={sendLocation} onRefresh={refreshOrders} />}
             {session.role === 'ADMIN' && <AdminDashboard session={session} orders={orders} campus={campus} live={snapshot} onRefresh={refreshOrders} />}
-          </>
+          </Suspense>
         )}
       </main>
 

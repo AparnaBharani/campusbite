@@ -139,6 +139,12 @@ EMAIL_PROVIDERS = {
         "login": "Gmail address that will send the codes: ",
         "secret": "App Password (hidden while you paste): ",
     },
+    "outlook": {
+        "host": "smtp.office365.com",
+        "steps": "Use an Outlook / Microsoft 365 account with Authenticated SMTP enabled (or an App Password if 2FA is on).",
+        "login": "Outlook / Office 365 email address: ",
+        "secret": "Password or App Password (hidden while you paste): ",
+    },
 }
 
 
@@ -147,8 +153,8 @@ def setup_email(provider: str) -> None:
     print(settings["steps"])
     login = input(settings["login"]).strip()
     secret = getpass.getpass(settings["secret"]).strip()
-    if provider == "gmail":
-        secret, sender = secret.replace(" ", ""), login
+    if provider in ("gmail", "outlook"):
+        secret, sender = (secret.replace(" ", "") if provider == "gmail" else secret), login
     else:
         sender = input("Sender address you confirmed in Brevo: ").strip()
     recipient = input("Campus address to send a test email to: ").strip()

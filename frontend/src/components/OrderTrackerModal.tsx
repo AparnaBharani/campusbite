@@ -82,6 +82,16 @@ export default function OrderTrackerModal({ token, order, orders, campus, live, 
       .catch(() => {});
   }, [order.id, order.status, order.review, token]);
 
+  useEffect(() => {
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key === 'Escape' && !sandboxSession) {
+        onClose();
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [onClose, sandboxSession]);
+
   const progress = order.status === 'CANCELLED'
     ? -1
     : order.status === 'DELIVERED'
@@ -527,6 +537,7 @@ export default function OrderTrackerModal({ token, order, orders, campus, live, 
                   onChange={(e) => setChatInput(e.target.value)}
                   onKeyDown={(e) => e.key === 'Enter' && void postChat(chatInput)}
                   placeholder="Message your rider…"
+                  aria-label="Message your rider"
                   className="flex-1 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs outline-none focus:border-swiggy-orange"
                 />
                 <button

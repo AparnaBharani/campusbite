@@ -10,7 +10,7 @@
 
 ## Key Capabilities
 
-- **Multi-Role Platform:** Server-enforced workspaces for **Students**, **Canteen Partners** (`Main Canteen / MC`, `IT Canteen / IT`, `MBA Canteen / MBA`), **Campus Riders** (`RIDER-01` .. `RIDER-05`), and **Admin Operations**.
+- **Multi-Role Platform:** Server-enforced workspaces for **Students**, **Canteen Partners** (`Main Canteen / MC`, `IT Canteen / IT`, **`MBA Canteen / MBA` — 100% Pure Veg**), **Campus Riders** (`RIDER-01` .. `RIDER-05`, daily cap **15 orders/day**, weekly **100+** & monthly **300+** badges), and **Admin Operations**, all with an integrated **order calendar** across all 4 portals.
 - **Swiggy Marketplace Parity:**
   - **Veg & Non-Veg Slidebars + Full Swiggy Filters:** Toggle `Veg` and `Non-Veg` slidebars independently, sort by relevance/rating/speed/cost, and filter by `Ratings 4.0+/4.5+`, `Fast Prep (≤3m / ≤5m)`, price brackets, and bestsellers (`GET /api/menu` + `SwiggyFiltersModal`).
   - **Offers, Coupons & Scheduled Preorders (`> ₹200`):** Interactive campus deals (`WELCOME50`, `CAMPUSFREE`, `AMRITA20`, `LATEEXAM15`, and **`FEAST50` Flat ₹50 OFF**), Campus One free-delivery pass, itemized Swiggy GST/packaging billing, and **Preorder Scheduling strictly for baskets above ₹200** with automatic `Preorder Hold · <slot>` dispatch staging.
@@ -18,11 +18,11 @@
   - **Post-Delivery Ratings & Personalized Recommendations:** Rate food and delivery partners (`1★–5★` + tags/comments) directly from the storefront or Order Tracker; past deliveries and reviews immediately re-rank **"Recommended for you"** alongside a **28-day IST weekday-hour demand forecast**.
 - **Hybrid Semantic Dish Search:** CPU-based character/word hash embeddings combined with Okapi BM25, exact dish matching, and mealtime-intent detection (`GET /api/search`).
 - **Swiggy-Inspired Dispatch Engine:** Spatial metric grid, Just-in-Time (JIT) hold calculation, VRP-lite 2-order batching, exact Branch-and-Bound Minimum-Cost Bipartite Matching, `≥ 75%` fleet utilization load shedding, and SAGA-style rider breakdown recovery.
-- **Student Accounts:** B.Tech, M.Tech and research scholars register with campus mail, a password and an emailed 6-digit code. Forgot password sends a reset code to the same mailbox and signs out older sessions.
-- **In-App Voice Calls:** Student and rider call each other in the browser over WebRTC; no phone numbers are shared. Both must be signed in, and the site must run on HTTPS or localhost. Set `TURN_*` if campus Wi-Fi blocks direct connections.
+- **Student Accounts:** B.Tech, M.Tech and research scholars register with campus mail (`@cb.students.amrita.edu`, `@cb.amrita.edu`, `@am.students.amrita.edu`, `@bl.students.amrita.edu`, `@ch.students.amrita.edu`, `@kh.students.amrita.edu`, `@students.amrita.edu`), a password, and an emailed 6-digit code (**2 orders/day limit per student**). Forgot password sends a reset code to the same mailbox and signs out older sessions. Staff/riders can sign in by code (`MC`/`IT`/`MBA`, `RIDER-01`..`RIDER-05`, or rider first name) and set a password from the dashboard banner.
+- **In-App Voice Calls:** Student and rider call each other in the browser over WebRTC (with Redis pub/sub signaling across workers and listen-only fallback when no mic is attached); no phone numbers are shared. Both must be signed in, and the site must run on HTTPS or localhost. Set `TURN_*` if campus Wi-Fi blocks direct connections.
 - **Next-Order Prediction:** From the second delivered order, a lightweight model trained on campus order history predicts the student's next dish (`backend/next_order.py`).
-- **3D Campus Map & Multi-Mode Checkout:** Road-snapped scooty routing across `513` OpenStreetMap nodes with MapLibre 3D buildings, plus Razorpay, Direct UPI (12-digit UTR verification), Campus Wallet, Sandbox UPI, and Cash on Delivery (COD) confirmed via 4-digit OTP.
-- **Scalable Persistence & Caching:** Connection-pooled PostgreSQL (`psycopg_pool`, advisory-locked SQL migrations `001`–`008`), Redis (`redis.asyncio`) caching & rate limiting, and dynamic student scaling (`1,200` to `9,000+` users), with zero-config in-memory fallback for local testing.
+- **3D Campus Map & Multi-Mode Checkout:** Road-snapped scooty routing across `513` OpenStreetMap nodes with MapLibre 3D buildings, single-rider focused live tracking, plus Razorpay, Direct UPI (12-digit UTR verification), Campus Wallet, Sandbox UPI, and Cash on Delivery (COD) confirmed via 4-digit OTP.
+- **Scalable Persistence & Caching:** Connection-pooled PostgreSQL (`psycopg_pool`, advisory-locked SQL migrations `001`–`010`), Redis (`redis.asyncio`) caching, rate limiting & WebRTC call pub/sub, and dynamic student scaling (`1,200` to `9,000+` users), with zero-config in-memory fallback for local testing.
 
 ---
 
@@ -30,9 +30,9 @@
 
 | Layer | Technology |
 | :--- | :--- |
-| **Frontend** | React 18, TypeScript, Vite, Tailwind CSS, MapLibre GL, Turf.js |
+| **Frontend** | React 19, TypeScript, Vite, Tailwind CSS, MapLibre GL, Turf.js |
 | **Backend API** | FastAPI, Python 3.10+, WebSockets (`/ws/live`), NetworkX, Shapely |
-| **Database & Cache** | PostgreSQL (`psycopg` + `psycopg_pool`, migrations `001`–`008`), Redis (`redis.asyncio`) |
+| **Database & Cache** | PostgreSQL (`psycopg` + `psycopg_pool`, migrations `001`–`010`), Redis (`redis.asyncio`) |
 | **Deployment** | Vercel Services (`vercel.json` routing `/api/*` & `/ws/*` to FastAPI, `/` to Vite) |
 
 ---
@@ -70,11 +70,11 @@ Open **<http://localhost:5173>** in your browser.
 
 | Role | Credential | Notes |
 | :--- | :--- | :--- |
-| **Student** | Sign up with `@cb.students.amrita.edu` mail | Needs SMTP. For a local demo without email, set `DEMO_STUDENT_PASSWORD` and use `CB.SC.U4AIE24220` |
+| **Student** | Sign up with campus mail (`@cb.students.amrita.edu`, `@cb.amrita.edu`, etc.) | Needs SMTP (Gmail/Outlook/Brevo) or local Mailpit (`:8025`). Local demo without email: set `DEMO_STUDENT_PASSWORD` and use `CB.SC.U4AIE24220` (**max 2 orders/day**) |
 | **Main Canteen (`MC`)** | `MC` | Manages Main Canteen orders, UTRs & menu |
 | **IT Canteen (`IT`)** | `IT` | Manages IT Canteen orders, UTRs & menu |
-| **MBA Canteen (`MBA`)** | `MBA` | Manages MBA Canteen orders, UTRs & menu |
-| **Campus Riders** | `RIDER-01` .. `RIDER-05` | Assigned across Ettimadai campus zones |
+| **MBA Canteen (`MBA`)** | `MBA` | Manages MBA Canteen (**100% Pure Veg**) orders, UTRs & menu |
+| **Campus Riders** | `RIDER-01` .. `RIDER-05` (or rider first name) | Active 5-rider fleet; **15 orders/day cap**, weekly **100+** & monthly **300+** badges |
 | **Admin Ops** | `Admin1` | Fleet dispatch, Cost Matrix, user scaling & support tickets |
 
 ---

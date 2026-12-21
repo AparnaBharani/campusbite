@@ -4,9 +4,9 @@ import { createCampusRouter } from './campusRouting';
 import type {
   AdminStats, BillPreview, CalendarResponse, CallAction, CallSignal, CampusGeoJSON, CampusLocations, CampusMapData, CostMatrixRow,
   Coupon, DispatchState, FleetUtilization, LiveSnapshot, MenuItem, NextOrderPrediction, OffersResponse, Order, OrderMessage,
-  OrderReview, PaymentConfigInfo, PaymentOrderSession, ProfileSummary, RecommendationsResponse,
+  OrderReview, OtpDeliveryTarget, PaymentConfigInfo, PaymentOrderSession, ProfileSummary, RecommendationsResponse,
   RiderLocationMessage, RiderStats, RouteEtaResponse, SavedAddress, SearchResponse, Session, SmtpStatus,
-  SubmitUtrPayload, SupportTicket, VerifyPaymentPayload,
+  SubmitUtrPayload, SupportTicket, UserAuthProfile, VerifyPaymentPayload,
 } from './types';
 
 const API_BASE = (import.meta.env.VITE_API_URL as string | undefined)?.replace(/\/$/, '') ?? '';
@@ -35,6 +35,10 @@ export async function login(credential: string, password?: string): Promise<Sess
 export async function registerStudent(payload: {
   name: string;
   email: string;
+  college_email?: string;
+  personal_email?: string;
+  username?: string;
+  phone?: string;
   password: string;
   code: string;
 }): Promise<Session> {
@@ -50,8 +54,20 @@ export const requestEmailOtp = (email: string, purpose: 'login' | 'signup' | 're
     method: 'POST',
     body: JSON.stringify({ email, purpose }),
   });
-export const resetPassword = (payload: { email: string; code: string; password: string }) =>
+export const forgotPasswordOtp = (identifier: string, target: OtpDeliveryTarget = 'college') =>
+  api<{ message: string }>('/auth/forgot-password', undefined, {
+    method: 'POST',
+    body: JSON.stringify({ identifier, target }),
+  });
+export const resetPassword = (payload: { email?: string; identifier?: string; code: string; password: string }) =>
   api<Session>('/api/auth/reset-password', undefined, { method: 'POST', body: JSON.stringify(payload) });
+export const resetPasswordByOtp = (payload: { identifier: string; code: string; password: string }) =>
+  api<{ message: string }>('/auth/reset-password', undefined, { method: 'POST', body: JSON.stringify(payload) });
+export const getAuthProfile = (token: string) => api<UserAuthProfile>('/api/auth/profile', token);
+export const updateAuthProfile = (
+  token: string,
+  payload: { username?: string | null; college_email?: string | null; personal_email?: string | null; phone?: string | null },
+) => api<UserAuthProfile>('/api/auth/profile', token, { method: 'PATCH', body: JSON.stringify(payload) });
 export const verifyEmailOtpLogin = (email: string, code: string) =>
   api<Session>('/api/auth/verify-otp-login', undefined, {
     method: 'POST',
@@ -379,3 +395,21 @@ export const getRiderStats = (token: string, riderId: string, date?: string) =>
       : `/api/riders/${encodeURIComponent(riderId)}/stats`,
     token,
   );
+
+export const setupLocalSmtp = (payload: {
+  mode: 'gmail' | 'outlook' | 'brevo' | 'mailpit';
+  smtp_user?: string;
+  smtp_password?: string;
+  smtp_from?: string;
+  test_recipient?: string;
+}) =>
+  api<{ message: string; smtp: SmtpStatus }>('/api/auth/setup-smtp', undefined, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+
+export const markRiderArrivedCanteen = (token: string, orderId: string) =>
+  api<Order>(`/api/orders/${orderId}/rider-arrived-canteen`, token, { method: 'POST' });
+
+export const markRiderArrivedDestination = (token: string, orderId: string) =>
+  api<Order>(`/api/orders/${orderId}/rider-arrived-destination`, token, { method: 'POST' });

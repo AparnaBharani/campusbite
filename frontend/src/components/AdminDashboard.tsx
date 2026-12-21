@@ -17,6 +17,7 @@ import {
 import type { AdminStats, CampusGeoJSON, CancelReason, DispatchState, LiveSnapshot, Order, RiderStats, Session, SupportTicket } from '../types';
 import CampusCalendarWidget from './CampusCalendarWidget';
 import LazyCampus3DMap from './LazyCampus3DMap';
+import StaffPasswordBanner from './StaffPasswordBanner';
 
 interface Props { session: Session; orders: Order[]; campus: CampusGeoJSON | null; live: LiveSnapshot | null; onRefresh: () => Promise<void> }
 const reasons: CancelReason[] = ['Food Over', 'Bad Weather - Cannot Deliver', 'Delivery Partner Unavailable'];
@@ -274,6 +275,7 @@ export default function AdminDashboard({ session, orders, campus, live, onRefres
 
       {notice && <div role="status" className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs font-bold text-emerald-900">{notice}</div>}
       {error && <div role="alert" className="rounded-xl bg-red-50 px-4 py-3 text-xs font-semibold text-red-700">{error}</div>}
+      <StaffPasswordBanner session={session} />
 
       {stats && (
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">

@@ -56,7 +56,7 @@ class CallSignalTests(unittest.IsolatedAsyncioTestCase):
         student, rider, other = self.connect(STUDENT), self.connect(RIDER), self.connect(ACCOUNTS["Arjun"])
         await self.signal(student, STUDENT, "invite")
         self.assertEqual(rider.actions, ["invite"])
-        self.assertEqual(rider.sent[0]["from_name"], "Student")
+        self.assertEqual(rider.sent[0]["from_name"], "Ishu")
         self.assertEqual((student.sent, other.sent), ([], []))
 
         await self.signal(rider, RIDER, "accept")

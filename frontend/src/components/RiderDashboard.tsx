@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { along, length, lineString } from '@turf/turf';
-import { api, getMyRiderStats, listOrderMessages, listReviewsApi, sendOrderMessage, simulateRiderDrop } from '../api';
+import { api, getMyRiderStats, listOrderMessages, listReviewsApi, markRiderArrivedCanteen, markRiderArrivedDestination, sendOrderMessage, simulateRiderDrop } from '../api';
 import { createCampusRouter } from '../campusRouting';
 import { notifyBrowser, playNotificationChime, requestNotificationPermission } from '../notifications';
 import type { CampusGeoJSON, LiveSnapshot, Order, OrderMessage, OrderReview, RiderLocationMessage, RiderStats, Session } from '../types';
 import CampusCalendarWidget from './CampusCalendarWidget';
 import LazyCampus3DMap from './LazyCampus3DMap';
+import StaffPasswordBanner from './StaffPasswordBanner';
 import { formatDurationSec, formatPrepClock } from './SwiggyBrand';
 import ToastStack, { type ToastItem } from './ToastStack';
 import { useVoiceCall } from './VoiceCall';
@@ -246,6 +247,7 @@ export default function RiderDashboard({ session, orders, campus, live, liveErro
       </div>
 
       {(error || liveError) && <div role="alert" className="mb-4 rounded-xl bg-red-50 p-3.5 text-xs font-semibold text-red-700">{error || liveError}</div>}
+      <StaffPasswordBanner session={session} />
 
       {!order && (
         <div className="rounded-2xl border border-slate-200/80 bg-white p-8 text-center shadow-card">
@@ -308,6 +310,21 @@ export default function RiderDashboard({ session, orders, campus, live, liveErro
                     </p>
                   )}
                   <div className="text-[10px] font-bold text-blue-700">Kitchen prep remaining: {formatPrepClock(order.prep_remaining_sec)}</div>
+                  {order.status === 'PREPARING_AWAITING_RIDER' && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={async () => {
+                        setBusy(true); setError('');
+                        try { await markRiderArrivedCanteen(session.token, order.id); await onRefresh(); }
+                        catch (err) { setError(err instanceof Error ? err.message : 'Could not mark canteen arrival'); }
+                        finally { setBusy(false); }
+                      }}
+                      className="mt-2 w-full rounded-xl bg-blue-700 px-3 py-2 text-xs font-extrabold text-white hover:bg-blue-800 disabled:opacity-50"
+                    >
+                      ✓ Mark Reached {order.canteen}
+                    </button>
+                  )}
                 </div>
               )}
               {order.status === 'FOOD_RECEIVED' && <div className="mt-4 rounded-xl bg-emerald-50 p-4 text-sm font-extrabold text-emerald-900">Food received · starting {order.road_distance_m.toLocaleString()} m ride to {order.destination}</div>}
@@ -321,6 +338,19 @@ export default function RiderDashboard({ session, orders, campus, live, liveErro
                     <button type="button" onClick={toggleGpsSharing} className={`rounded-xl px-3 py-3 text-xs font-extrabold ${gpsSharing ? 'bg-swiggy-ink text-white' : 'bg-swiggy-orange text-white hover:bg-[#e64800]'}`}>{gpsSharing ? 'Stop Live GPS' : 'Share Live GPS'}</button>
                     <button type="button" onClick={toggleSimulation} className={`rounded-xl px-3 py-3 text-xs font-extrabold ${simulating ? 'bg-swiggy-ink text-white' : 'border border-orange-200 bg-white text-swiggy-orange hover:bg-orange-50'}`}>{simulating ? 'Stop Simulation' : 'Simulate Campus Ride'}</button>
                   </div>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={async () => {
+                      setBusy(true); setError('');
+                      try { await markRiderArrivedDestination(session.token, order.id); await onRefresh(); }
+                      catch (err) { setError(err instanceof Error ? err.message : 'Could not mark arrival'); }
+                      finally { setBusy(false); }
+                    }}
+                    className="w-full rounded-xl bg-swiggy-green px-3 py-2 text-xs font-extrabold text-white hover:bg-emerald-700 disabled:opacity-50"
+                  >
+                    ✓ Mark Arrived at {order.destination}
+                  </button>
                   <p className="text-[10px] font-semibold text-emerald-800">{gpsSharing ? 'Device GPS active (snaps to campus route within 250 m; off-campus browsers should use Simulate Campus Ride).' : simulating ? 'Dynamic route simulation active (accelerates on straights, slows at turns & arrival).' : 'Share device GPS or simulate a campus ride to drive live scooty updates.'}</p>
                 </div>
               )}
@@ -373,6 +403,7 @@ export default function RiderDashboard({ session, orders, campus, live, liveErro
                 </div>
                 <div className="mt-2 flex gap-1.5">
                   <input
+                    aria-label="Reply to student"
                     value={chatText}
                     onChange={(e) => setChatText(e.target.value)}
                     onKeyDown={(e) => e.key === 'Enter' && void replyToStudent(chatText)}
